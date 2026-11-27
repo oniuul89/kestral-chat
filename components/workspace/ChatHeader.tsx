@@ -28,6 +28,7 @@ interface ChatHeaderProps {
   searchQuery: string;
   onSearchChange: (q: string) => void;
   onStartCall: () => void;
+  callDisabled?: boolean;
   onTogglePin: () => void;
   onToggleMute: () => void;
   onMarkUnread: () => void;
@@ -43,6 +44,7 @@ export function ChatHeader({
   searchQuery,
   onSearchChange,
   onStartCall,
+  callDisabled = false,
   onTogglePin,
   onToggleMute,
   onMarkUnread,
@@ -119,9 +121,10 @@ export function ChatHeader({
             <button
               type="button"
               onClick={onStartCall}
-              aria-label="Start audio call"
-              title="Audio call"
-              className="w-10 h-10 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+              disabled={callDisabled}
+              aria-label={callDisabled ? 'Already on a call' : 'Start audio call'}
+              title={callDisabled ? 'Already on a call' : 'Audio call'}
+              className="w-10 h-10 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Phone className="w-[18px] h-[18px]" aria-hidden="true" />
             </button>

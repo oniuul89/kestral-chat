@@ -65,6 +65,7 @@ import {
   playMessageAlertSound,
   shouldShowBackgroundNotification,
   showDesktopNotification,
+  unlockAlertAudio,
 } from '@/lib/messaging/alerts';
 import {
   buildStableConversationIdsKey,
@@ -75,6 +76,7 @@ import {
   shouldMarkConversationRead,
   type QueuedCallSignal,
 } from '@/lib/messaging/realtime';
+import { decideIncomingOfferAction } from '@/lib/messaging/call-state';
 import type {
   AttachmentItem,
   ConversationSummary,
@@ -170,6 +172,23 @@ export function MessagingWorkspace({
   const [callOverlayStatus, setCallOverlayStatus] = useState<ActiveCallSession['status'] | null>(
     null
   );
+  const activeCallRef = useRef<ActiveCallSession | null>(null);
+  const callOverlayStatusRef = useRef<ActiveCallSession['status'] | null>(null);
+  const pushToastRef = useRef(pushToast);
+  const userRef = useRef<UserProfile>(user);
+
+  useEffect(() => {
+    activeCallRef.current = activeCall;
+    callOverlayStatusRef.current = callOverlayStatus;
+  }, [activeCall, callOverlayStatus]);
+
+  useEffect(() => {
+    pushToastRef.current = pushToast;
+  }, [pushToast]);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
 
   // Background-tab alert tracking
   const [backgroundUnreadCount, setBackgroundUnreadCount] = useState(0);
@@ -568,21 +587,81 @@ export function MessagingWorkspace({
           if (signal.kind === 'offer' && signal.sdp) {
             const incomingCallId =
               typeof signal.callId === 'string' && signal.callId ? signal.callId : id;
-            setActiveCall((curr) => {
-              // Ignore duplicate offer for an already active call
-              if (curr && curr.callId === incomingCallId) return curr;
-              return {
-                callId: incomingCallId,
-                conversationId,
-                peerUserId: fromUserId,
-                peerName: fromDisplayName,
-                peerAvatarUrl: fromAvatarUrl,
-                callKind: 'audio',
-                direction: 'incoming',
-                status: 'ringing',
-                offer: signal.sdp as RTCSessionDescriptionInit,
-              };
+            const currentCall = activeCallRef.current;
+            const effectiveStatus = callOverlayStatusRef.current ?? currentCall?.status;
+            const decision = decideIncomingOfferAction({
+              currentUserId: user.id,
+              currentCall: currentCall
+                ? {
+                    callId: currentCall.callId,
+                    peerUserId: currentCall.peerUserId,
+                    direction: currentCall.direction,
+                    status: effectiveStatus ?? currentCall.status,
+                  }
+                : null,
+              incomingCallId,
+              incomingFromUserId: fromUserId,
+              isIceRestart: signal.iceRestart === true,
             });
+
+            if (decision === 'reply-busy') {
+              // Keep the ongoing call completely undisturbed and tell the new caller line is busy
+              void sendCallSignal(conversationId, userRef.current, fromUserId, {
+                kind: 'busy',
+                callId: incomingCallId,
+                callKind: 'audio',
+                reason: 'busy',
+              }).catch(() => undefined);
+              pushToastRef.current({
+                title: `${fromDisplayName} tried to call`,
+                description: 'Line busy — you are already on another call',
+                tone: 'info',
+              });
+              return;
+            }
+
+            if (decision === 'forward-renegotiate') {
+              setIncomingCallSignals((prev) => [
+                ...prev.slice(-63),
+                {
+                  id,
+                  conversationId,
+                  fromUserId,
+                  fromDisplayName,
+                  fromAvatarUrl,
+                  signal,
+                  receivedAt: Date.now(),
+                },
+              ]);
+              return;
+            }
+
+            if (decision === 'ignore-duplicate' || decision === 'resolve-glare-keep-outgoing') {
+              return;
+            }
+
+            if (decision === 'resolve-glare-accept' && currentCall) {
+              void sendCallSignal(currentCall.conversationId, userRef.current, currentCall.peerUserId, {
+                kind: 'hangup',
+                callId: currentCall.callId,
+                callKind: 'audio',
+              }).catch(() => undefined);
+            }
+
+            const nextSession: ActiveCallSession = {
+              callId: incomingCallId,
+              conversationId,
+              peerUserId: fromUserId,
+              peerName: fromDisplayName,
+              peerAvatarUrl: fromAvatarUrl,
+              callKind: 'audio',
+              direction: 'incoming',
+              status: 'ringing',
+              offer: signal.sdp as RTCSessionDescriptionInit,
+            };
+            activeCallRef.current = nextSession;
+            callOverlayStatusRef.current = 'ringing';
+            setActiveCall(nextSession);
           } else {
             setIncomingCallSignals((prev) => [
               ...prev.slice(-63),
@@ -1027,14 +1106,29 @@ export function MessagingWorkspace({
                   infoOpen={infoOpen}
                   searchQuery={inChatSearch}
                   onSearchChange={setInChatSearch}
+                  callDisabled={Boolean(activeCall)}
                   onStartCall={() => {
+                    unlockAlertAudio();
                     if (!activeConversation.peerUser) return;
+                    if (activeCallRef.current) {
+                      pushToast({
+                        title: 'You are already on a call',
+                        tone: 'error',
+                      });
+                      return;
+                    }
+                    if (activeConversation.peerUser.isBlocked) {
+                      pushToast({
+                        title: 'Cannot call while messaging is blocked',
+                        tone: 'error',
+                      });
+                      return;
+                    }
                     const callId =
                       typeof crypto !== 'undefined' && crypto.randomUUID
                         ? crypto.randomUUID()
                         : `call-${Date.now()}`;
-                    setIncomingCallSignals([]);
-                    setActiveCall({
+                    const nextSession: ActiveCallSession = {
                       callId,
                       conversationId: activeConversation.id,
                       peerUserId: activeConversation.peerUser.id,
@@ -1043,7 +1137,11 @@ export function MessagingWorkspace({
                       callKind: 'audio',
                       direction: 'outgoing',
                       status: 'ringing',
-                    });
+                    };
+                    activeCallRef.current = nextSession;
+                    callOverlayStatusRef.current = 'ringing';
+                    setIncomingCallSignals([]);
+                    setActiveCall(nextSession);
                   }}
                   onTogglePin={() =>
                     patchConversation(activeConversation.id, {
@@ -1287,27 +1385,48 @@ export function MessagingWorkspace({
           key={activeCall.callId}
           session={activeCall}
           soundEnabled={settings.notificationPreferences.sound}
-          onStatusChange={setCallOverlayStatus}
+          onStatusChange={(nextStatus) => {
+            callOverlayStatusRef.current = nextStatus;
+            setCallOverlayStatus(nextStatus);
+          }}
           sendSignal={async (targetUserId, conversationId, signal) => {
+            const isCritical = signal.kind === 'offer' || signal.kind === 'answer';
             try {
               await sendCallSignal(conversationId, user, targetUserId, signal);
-            } catch (err) {
-              console.error('[CallOverlay] Signaling write failed:', err);
+            } catch (firstErr) {
+              if (!isCritical) {
+                console.error('[CallOverlay] Non-critical signaling write failed:', firstErr);
+                return;
+              }
+              // Retry once for transient network hiccups before surfacing error to CallOverlay
+              await new Promise((resolve) => setTimeout(resolve, 350));
+              try {
+                await sendCallSignal(conversationId, user, targetUserId, signal);
+              } catch (retryErr) {
+                console.error('[CallOverlay] Critical signaling write failed:', retryErr);
+                throw retryErr;
+              }
             }
           }}
           incomingSignals={incomingCallSignals}
           onConsumeSignals={handleConsumeCallSignals}
           onCloseCall={() => {
+            const closedCallId = activeCall.callId;
             if (activeCallNotifCloseRef.current) {
               activeCallNotifCloseRef.current();
               activeCallNotifCloseRef.current = null;
             }
-            void closeDesktopNotificationsByTag(`kestrel-call-${activeCall.callId}`);
+            void closeDesktopNotificationsByTag(`kestrel-call-${closedCallId}`);
+            activeCallRef.current = null;
+            callOverlayStatusRef.current = null;
             setCallOverlayStatus(null);
             setActiveCall(null);
-            setIncomingCallSignals([]);
+            setIncomingCallSignals((prev) =>
+              prev.filter((item) => item.signal.callId !== closedCallId)
+            );
           }}
           onNotifyError={(msg) => pushToast({ title: msg, tone: 'error' })}
+          onNotifyInfo={(msg) => pushToast({ title: msg, tone: 'info' })}
         />
       )}
 

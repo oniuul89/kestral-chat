@@ -509,7 +509,7 @@
     },
     "CallSignal": {
       "title": "CallSignal",
-      "description": "WebRTC signaling payload (SDP offer/answer, ICE candidate, hangup/reject).",
+      "description": "WebRTC signaling payload (SDP offer/answer, ICE candidate, busy, hangup/reject).",
       "type": "object",
       "properties": {
         "id": {
@@ -543,7 +543,7 @@
         },
         "kind": {
           "type": "string",
-          "enum": ["offer", "answer", "ice-candidate", "reject", "hangup"]
+          "enum": ["offer", "answer", "ice-candidate", "reject", "hangup", "busy"]
         },
         "callKind": {
           "type": "string",

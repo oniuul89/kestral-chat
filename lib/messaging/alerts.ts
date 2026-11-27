@@ -147,6 +147,41 @@ export function generateMessageChimeWavBytes(): Uint8Array {
   return encodeMonoPcm16Wav(samples, SAMPLE_RATE);
 }
 
+/**
+ * Synthesizes a recognizable 1.65-second telecom line-busy tone
+ * (three crisp 480Hz + 620Hz dual-tone pulses).
+ */
+export function generateBusyToneWavBytes(): Uint8Array {
+  const durationSec = 1.65;
+  const totalSamples = Math.floor(SAMPLE_RATE * durationSec);
+  const samples = new Float32Array(totalSamples);
+  const pulses = [
+    { start: 0.0, end: 0.35 },
+    { start: 0.6, end: 0.95 },
+    { start: 1.2, end: 1.55 },
+  ];
+  const fadeSamples = Math.floor(0.015 * SAMPLE_RATE);
+
+  for (const pulse of pulses) {
+    const startIdx = Math.floor(pulse.start * SAMPLE_RATE);
+    const endIdx = Math.min(totalSamples, Math.floor(pulse.end * SAMPLE_RATE));
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const local = i - startIdx;
+      const rem = endIdx - i;
+      const t = i / SAMPLE_RATE;
+      let env = 1;
+      if (local < fadeSamples) env = local / fadeSamples;
+      else if (rem < fadeSamples) env = rem / fadeSamples;
+      const wave =
+        0.5 * Math.sin(2 * Math.PI * 480 * t) +
+        0.5 * Math.sin(2 * Math.PI * 620 * t);
+      samples[i] = wave * env * 0.28;
+    }
+  }
+
+  return encodeMonoPcm16Wav(samples, SAMPLE_RATE);
+}
+
 export function formatMessageNotificationBody(params: {
   messageType: MessageType;
   body: string;
@@ -280,12 +315,13 @@ let sharedAudioCtx: AudioContext | null = null;
 let incomingRingUrl: string | null = null;
 let ringbackUrl: string | null = null;
 let messageChimeUrl: string | null = null;
+let busyToneUrl: string | null = null;
 let unlockedRingAudio: HTMLAudioElement | null = null;
 let unlockedChimeAudio: HTMLAudioElement | null = null;
 let audioUnlockInstalled = false;
 let audioUnlocked = false;
 
-function getOrCreateBlobUrl(kind: 'incoming' | 'ringback' | 'chime'): string | null {
+function getOrCreateBlobUrl(kind: 'incoming' | 'ringback' | 'chime' | 'busy'): string | null {
   if (typeof window === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
     return null;
   }
@@ -304,6 +340,14 @@ function getOrCreateBlobUrl(kind: 'incoming' | 'ringback' | 'chime'): string | n
       ringbackUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
     }
     return ringbackUrl;
+  }
+  if (kind === 'busy') {
+    if (!busyToneUrl) {
+      const bytes = generateBusyToneWavBytes();
+      const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      busyToneUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+    }
+    return busyToneUrl;
   }
   if (!messageChimeUrl) {
     const bytes = generateMessageChimeWavBytes();
@@ -548,6 +592,60 @@ export function startCallRingtone(direction: 'incoming' | 'outgoing'): () => voi
       clearInterval(fallbackInterval);
       fallbackInterval = null;
     }
+    if (activeAudio) {
+      try {
+        activeAudio.pause();
+        activeAudio.currentTime = 0;
+      } catch {
+        // Ignore
+      }
+    }
+  };
+}
+
+/**
+ * Plays a short 3-pulse telecom busy tone when the callee is already on another call.
+ */
+export function playCallBusyTone(): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+
+  let activeAudio: HTMLAudioElement | null = null;
+  const src = getOrCreateBlobUrl('busy');
+  if (src) {
+    activeAudio = new Audio(src);
+    activeAudio.muted = false;
+    activeAudio.volume = 0.55;
+    activeAudio.currentTime = 0;
+    const p = activeAudio.play();
+    if (p) {
+      p.catch(() => {
+        const ctx = getSharedAudioContext();
+        if (!ctx) return;
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => undefined);
+        }
+        try {
+          const base = ctx.currentTime;
+          for (const offset of [0, 0.55, 1.1]) {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(480, base + offset);
+            gain.gain.setValueAtTime(0.08, base + offset);
+            gain.gain.setValueAtTime(0.0001, base + offset + 0.32);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(base + offset);
+            osc.stop(base + offset + 0.34);
+          }
+        } catch {
+          // Ignore
+        }
+      });
+    }
+  }
+
+  return () => {
     if (activeAudio) {
       try {
         activeAudio.pause();

@@ -323,7 +323,7 @@ service cloud.firestore {
         data.fromDisplayName.size() <= 60 &&
         data.fromAvatarUrl is string &&
         data.fromAvatarUrl.size() <= 500 &&
-        data.kind in ['offer', 'answer', 'ice-candidate', 'reject', 'hangup'] &&
+        data.kind in ['offer', 'answer', 'ice-candidate', 'reject', 'hangup', 'busy'] &&
         data.callKind == 'audio' &&
         data.payload is map &&
         data.createdAt is timestamp;

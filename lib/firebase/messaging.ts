@@ -21,10 +21,8 @@ import type { User as FirebaseUser } from 'firebase/auth';
 import { auth, db } from './client';
 import { handleFirestoreError, OperationType } from './errors';
 import { computeMessageDeliveryStatus } from '@/lib/messaging/receipts';
-import {
-  computeSidebarLastMessageStatus,
-  isCallSignalFresh,
-} from '@/lib/messaging/realtime';
+import { computeSidebarLastMessageStatus } from '@/lib/messaging/realtime';
+import { shouldAcceptIncomingCallOffer } from '@/lib/messaging/call-state';
 import type {
   AttachmentItem,
   ConversationMemberItem,
@@ -1752,6 +1750,12 @@ export async function sendCallSignal(
   const callKind = 'audio';
   const payload: Record<string, unknown> = {};
   if (signal.callId) payload.callId = String(signal.callId);
+  if (typeof signal.reason === 'string' && signal.reason) {
+    payload.reason = signal.reason.slice(0, 64);
+  }
+  if (signal.iceRestart === true) {
+    payload.iceRestart = true;
+  }
   if (signal.sdp && typeof signal.sdp === 'object') {
     const rawSdp = signal.sdp as { type?: unknown; sdp?: unknown };
     payload.sdp = {
@@ -1788,6 +1792,15 @@ export async function sendCallSignal(
   }
 }
 
+const SIGNAL_SORT_PRIORITY: Record<string, number> = {
+  offer: 0,
+  answer: 1,
+  'ice-candidate': 2,
+  busy: 3,
+  reject: 4,
+  hangup: 5,
+};
+
 export function subscribeCallSignals(
   conversationId: string,
   currentUid: string,
@@ -1801,44 +1814,80 @@ export function subscribeCallSignals(
   }) => void
 ): Unsubscribe {
   const seen = new Set<string>();
+  let initialSnapshotHandled = false;
+  const cleanupTimers: ReturnType<typeof setTimeout>[] = [];
   const path = `conversations/${conversationId}/calls`;
   const callsQuery = query(
     collection(db, 'conversations', conversationId, 'calls'),
     where('targetUserId', '==', currentUid)
   );
-  return onSnapshot(
+
+  const unsub = onSnapshot(
     callsQuery,
     (snap) => {
-      for (const change of snap.docChanges()) {
-        if (change.type !== 'added') continue;
-        const d = change.doc;
-        if (seen.has(d.id)) continue;
-        const data = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
-        if (String(data.targetUserId || '') !== currentUid) continue;
-        seen.add(d.id);
+      const isInitialSnapshot = !initialSnapshotHandled;
+      initialSnapshotHandled = true;
 
-        const kind = String(data.kind || '');
-        const createdIso = toOptionalIso(data.createdAt);
-        const createdAtMs = createdIso ? new Date(createdIso).getTime() : null;
+      const addedDocs = snap
+        .docChanges()
+        .filter((change) => change.type === 'added')
+        .map((change) => {
+          const d = change.doc;
+          const data = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+          const kind = String(data.kind || '');
+          const createdIso = toOptionalIso(data.createdAt);
+          const createdAtMs = createdIso ? new Date(createdIso).getTime() : null;
+          return { id: d.id, data, kind, createdAtMs };
+        });
 
-        // Clean up consumed or stale signaling document immediately
-        void deleteDoc(doc(db, 'conversations', conversationId, 'calls', d.id)).catch(() => undefined);
+      // Process offer/answer before ICE candidates when multiple signals land in one snapshot
+      addedDocs.sort((a, b) => {
+        const pa = SIGNAL_SORT_PRIORITY[a.kind] ?? 10;
+        const pb = SIGNAL_SORT_PRIORITY[b.kind] ?? 10;
+        if (pa !== pb) return pa - pb;
+        return (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0);
+      });
 
-        // Skip stale offers from abandoned/previous sessions
-        if (kind === 'offer' && !isCallSignalFresh(createdAtMs)) {
+      for (const item of addedDocs) {
+        if (seen.has(item.id)) continue;
+        if (String(item.data.targetUserId || '') !== currentUid) continue;
+        seen.add(item.id);
+
+        // Skip stale offers left over from previous sessions ONLY on the initial page-load
+        // snapshot; live incoming offers are never rejected due to device clock skew.
+        if (
+          item.kind === 'offer' &&
+          !shouldAcceptIncomingCallOffer({
+            isInitialSnapshot,
+            createdAtMs: item.createdAtMs,
+          })
+        ) {
+          void deleteDoc(doc(db, 'conversations', conversationId, 'calls', item.id)).catch(
+            () => undefined
+          );
           continue;
         }
 
-        const payload = (data.payload as Record<string, unknown>) || {};
+        // Delay Firestore cleanup slightly so if the same user is signed in on multiple
+        // devices/tabs, all devices receive the incoming offer before it is deleted.
+        const deleteDelayMs = item.kind === 'offer' ? 6000 : 2500;
+        const timer = setTimeout(() => {
+          void deleteDoc(doc(db, 'conversations', conversationId, 'calls', item.id)).catch(
+            () => undefined
+          );
+        }, deleteDelayMs);
+        cleanupTimers.push(timer);
+
+        const payload = (item.data.payload as Record<string, unknown>) || {};
         onSignal({
-          id: d.id,
+          id: item.id,
           conversationId,
-          fromUserId: String(data.fromUserId || ''),
-          fromDisplayName: String(data.fromDisplayName || 'Caller'),
-          fromAvatarUrl: data.fromAvatarUrl ? String(data.fromAvatarUrl) : null,
+          fromUserId: String(item.data.fromUserId || ''),
+          fromDisplayName: String(item.data.fromDisplayName || 'Caller'),
+          fromAvatarUrl: item.data.fromAvatarUrl ? String(item.data.fromAvatarUrl) : null,
           signal: {
-            kind,
-            callKind: String(data.callKind || 'audio'),
+            kind: item.kind,
+            callKind: String(item.data.callKind || 'audio'),
             ...payload,
           },
         });
@@ -1849,4 +1898,10 @@ export function subscribeCallSignals(
       handleFirestoreError(error, OperationType.LIST, path);
     }
   );
+
+  return () => {
+    for (const t of cleanupTimers) clearTimeout(t);
+    cleanupTimers.length = 0;
+    unsub();
+  };
 }

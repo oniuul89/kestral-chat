@@ -6,6 +6,7 @@ import {
   classifyNotificationEnvironment,
   DEFAULT_APP_TITLE,
   formatMessageNotificationBody,
+  generateBusyToneWavBytes,
   generateMessageChimeWavBytes,
   generateRingbackWavBytes,
   generateRingtoneWavBytes,
@@ -39,9 +40,10 @@ function assertValidWav(bytes: Uint8Array, minDurationSamples: number): void {
   assert.ok(peak > 1000, `Expected audible WAV peak > 1000, got ${peak}`);
 }
 
-test('synthesized ringtone, ringback, and message chime produce valid audible 16-bit PCM WAV buffers', () => {
+test('synthesized ringtone, ringback, busy tone, and message chime produce valid audible 16-bit PCM WAV buffers', () => {
   assertValidWav(generateRingtoneWavBytes(), 22050 * 2);
   assertValidWav(generateRingbackWavBytes(), 22050 * 2);
+  assertValidWav(generateBusyToneWavBytes(), 22050 * 1.5);
   assertValidWav(generateMessageChimeWavBytes(), 22050 * 0.2);
 });
 
