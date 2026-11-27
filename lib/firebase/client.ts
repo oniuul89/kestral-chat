@@ -10,7 +10,20 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const envAuthDomain = (process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || '')
+  .trim()
+  .replace(/^https?:\/\//i, '')
+  .replace(/\/+$/, '');
+
+export const resolvedAuthDomain = envAuthDomain || firebaseConfig.authDomain;
+
+const app =
+  getApps().length > 0
+    ? getApp()
+    : initializeApp({
+        ...firebaseConfig,
+        authDomain: resolvedAuthDomain,
+      });
 
 function createOptimizedFirestore(): Firestore {
   const databaseId = firebaseConfig.firestoreDatabaseId;

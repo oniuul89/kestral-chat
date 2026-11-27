@@ -21,6 +21,8 @@ import {
   formatFirebaseAuthError,
   useFirebaseAuth,
 } from '@/components/providers/FirebaseProvider';
+import { resolvedAuthDomain } from '@/lib/firebase/client';
+import { isSameOriginAuthDomain } from '@/lib/firebase/auth-helpers';
 import { isRunningInIframe } from '@/lib/messaging/alerts';
 
 export type AuthMode = 'signin' | 'signup' | 'forgot' | 'verify' | 'reset';
@@ -46,6 +48,7 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
     applyVerificationCode,
     sendPasswordReset,
     confirmPasswordResetCode,
+    retryBootstrap,
     signOut,
   } = useFirebaseAuth();
 
@@ -71,11 +74,22 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
   const effectiveMode: AuthMode =
     firebaseUser && !firebaseUser.emailVerified ? 'verify' : mode;
 
+  const isAuthenticatedReady = Boolean(
+    authReady && !bootstrapping && firebaseUser?.emailVerified && profile
+  );
+
   // Redirect authenticated, verified users straight to workspace or onboarding
   useEffect(() => {
-    if (!authReady || bootstrapping || !firebaseUser?.emailVerified || !profile) return;
-    router.replace(profile.onboardingCompleted ? '/' : '/onboarding');
-  }, [authReady, bootstrapping, firebaseUser, profile, router]);
+    if (!isAuthenticatedReady || !profile) return;
+    const targetPath = profile.onboardingCompleted ? '/' : '/onboarding';
+    router.replace(targetPath);
+    const fallbackTimer = window.setTimeout(() => {
+      if (window.location.pathname.startsWith('/auth')) {
+        window.location.replace(targetPath);
+      }
+    }, 1500);
+    return () => window.clearTimeout(fallbackTimer);
+  }, [isAuthenticatedReady, profile, router]);
 
   // Handle Firebase email action links (?mode=verifyEmail|resetPassword&oobCode=...)
   useEffect(() => {
@@ -141,16 +155,26 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
   };
 
   const handleGoogleAuth = async (preferRedirect = false) => {
+    // Launch Google auth synchronously before React state updates so the browser
+    // preserves the click's user-gesture activation for popup windows.
+    const authPromise = signInWithGoogle({ preferRedirect });
     setError(null);
     setNotice(null);
     setGooglePending(true);
     try {
-      const userProfile = await signInWithGoogle({ preferRedirect });
+      const userProfile = await authPromise;
       if (userProfile) {
         router.replace(userProfile.onboardingCompleted ? '/' : '/onboarding');
       }
     } catch (err) {
-      if (!isRunningInIframe()) {
+      const canUseSameOriginRedirect =
+        !isRunningInIframe() &&
+        typeof window !== 'undefined' &&
+        isSameOriginAuthDomain({
+          currentHost: window.location.host,
+          authDomain: resolvedAuthDomain,
+        });
+      if (canUseSameOriginRedirect) {
         setShowRedirectOption(true);
       }
       setError(formatFirebaseAuthError(err, 'Could not complete Google sign-in.'));
@@ -343,6 +367,22 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
                 subtitle: 'Use your email and password, or continue with Google below.',
               };
 
+  if (isAuthenticatedReady) {
+    return (
+      <AuthShell>
+        <div className="py-10 flex flex-col items-center justify-center gap-3 text-center">
+          <Loader2 className="w-6 h-6 animate-spin text-[var(--accent-primary)]" aria-hidden="true" />
+          <p className="text-sm font-semibold text-[var(--text-primary)]">
+            Opening your Kestrel workspace…
+          </p>
+          <p className="text-xs text-[var(--text-secondary)]">
+            Signed in as {firebaseUser?.email}
+          </p>
+        </div>
+      </AuthShell>
+    );
+  }
+
   return (
     <AuthShell>
       <div className="space-y-5">
@@ -403,9 +443,27 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
         {activeError && (
           <div
             role="alert"
-            className="rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger)]/10 px-3.5 py-2.5 text-xs font-medium text-[var(--status-danger)] leading-relaxed"
+            className="rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger)]/10 px-3.5 py-2.5 text-xs font-medium text-[var(--status-danger)] leading-relaxed space-y-2.5"
           >
-            {activeError}
+            <p>{activeError}</p>
+            {firebaseUser?.emailVerified && !profile && !bootstrapping && (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => void retryBootstrap()}
+                  className="h-8 px-3 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold transition-colors"
+                >
+                  Retry loading workspace
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleUseDifferentAccount()}
+                  className="h-8 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-surface)] text-xs font-semibold transition-colors"
+                >
+                  Switch account
+                </button>
+              </div>
+            )}
           </div>
         )}
 

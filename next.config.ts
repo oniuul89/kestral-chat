@@ -1,7 +1,9 @@
 import type { NextConfig } from 'next';
 import { PHASE_DEVELOPMENT_SERVER } from 'next/constants';
+import firebaseConfig from './firebase-applet-config.json';
 
 export default function createNextConfig(phase: string): NextConfig {
+  const firebaseAuthOrigin = `https://${firebaseConfig.authDomain}`;
   return {
     distDir: phase === PHASE_DEVELOPMENT_SERVER ? '.next-dev' : '.next',
     reactStrictMode: true,
@@ -33,6 +35,18 @@ export default function createNextConfig(phase: string): NextConfig {
               value: 'same-origin-allow-popups',
             },
           ],
+        },
+      ];
+    },
+    async rewrites() {
+      return [
+        {
+          source: '/__/auth/:path*',
+          destination: `${firebaseAuthOrigin}/__/auth/:path*`,
+        },
+        {
+          source: '/__/firebase/init.json',
+          destination: `${firebaseAuthOrigin}/__/firebase/init.json`,
         },
       ];
     },

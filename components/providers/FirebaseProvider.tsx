@@ -3,6 +3,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   applyActionCode,
+  browserPopupRedirectResolver,
   confirmPasswordReset,
   createUserWithEmailAndPassword,
   getRedirectResult,
@@ -15,11 +16,14 @@ import {
   signOut as firebaseSignOut,
   updateProfile,
   type User as FirebaseUser,
+  type UserCredential,
 } from 'firebase/auth';
-import { auth, googleProvider, testConnection } from '@/lib/firebase/client';
+import { auth, googleProvider, resolvedAuthDomain, testConnection } from '@/lib/firebase/client';
 import {
   formatFirebaseAuthError,
   getFirebaseErrorCode,
+  getSilentRedirectFailureMessage,
+  isPendingRedirectFresh,
   shouldFallbackToRedirectAuth,
 } from '@/lib/firebase/auth-helpers';
 import { bootstrapUserProfile, updatePresence } from '@/lib/firebase/messaging';
@@ -31,6 +35,18 @@ import type { UserProfile, UserSettings } from '@/types/messaging';
 export { formatFirebaseAuthError };
 
 const GOOGLE_REDIRECT_FLAG_KEY = 'kestrel_google_redirect_pending';
+
+// Deduplicate getRedirectResult across React Strict Mode double-mounts so a
+// redirect credential is never consumed and discarded by an unmounted effect.
+let inflightRedirectResult: Promise<UserCredential | null> | null = null;
+let redirectFailureReported = false;
+
+function consumeInitialRedirectResult(): Promise<UserCredential | null> {
+  if (!inflightRedirectResult) {
+    inflightRedirectResult = getRedirectResult(auth, browserPopupRedirectResolver);
+  }
+  return inflightRedirectResult;
+}
 
 export interface EmailSignInResult {
   user: FirebaseUser;
@@ -84,7 +100,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [redirectAuthPending, setRedirectAuthPending] = useState(() => {
     if (typeof window === 'undefined') return false;
     try {
-      return window.sessionStorage.getItem(GOOGLE_REDIRECT_FLAG_KEY) === '1';
+      return isPendingRedirectFresh(window.sessionStorage.getItem(GOOGLE_REDIRECT_FLAG_KEY));
     } catch {
       return false;
     }
@@ -92,91 +108,151 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [signingOut, setSigningOut] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const activeUidRef = useRef<string | null>(null);
+  const loadedUidRef = useRef<string | null>(null);
+  const loadedProfileRef = useRef<UserProfile | null>(null);
 
   useEffect(() => {
     void testConnection();
   }, []);
 
-  const syncProfileForUser = useCallback(async (nextUser: FirebaseUser): Promise<UserProfile | null> => {
-    activeUidRef.current = nextUser.uid;
-    setBootstrapError(null);
+  const syncProfileForUser = useCallback(
+    async (
+      nextUser: FirebaseUser,
+      options?: { force?: boolean }
+    ): Promise<UserProfile | null> => {
+      activeUidRef.current = nextUser.uid;
+      setBootstrapError(null);
 
-    if (!nextUser.emailVerified) {
-      setProfile(null);
-      setSettings(null);
-      setHasAdminDoc(false);
-      setBootstrapping(false);
-      setAuthReady(true);
-      return null;
-    }
-
-    setBootstrapping(true);
-    try {
-      const isPrimary = (nextUser.email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
-      const [res, explicitAdmin] = await Promise.all([
-        bootstrapUserProfile(nextUser),
-        isPrimary ? Promise.resolve(false) : checkIsExplicitAdminDoc(nextUser.uid),
-      ]);
-      if (activeUidRef.current === nextUser.uid) {
-        setProfile(res.user);
-        setSettings(res.settings);
-        setHasAdminDoc(explicitAdmin);
-      }
-      return res.user;
-    } catch (err) {
-      if (activeUidRef.current === nextUser.uid) {
-        setBootstrapError(err instanceof Error ? err.message : 'Failed to load Firebase profile.');
-      }
-      return null;
-    } finally {
-      if (activeUidRef.current === nextUser.uid || activeUidRef.current === null) {
+      if (!nextUser.emailVerified) {
+        loadedUidRef.current = null;
+        loadedProfileRef.current = null;
+        setProfile(null);
+        setSettings(null);
+        setHasAdminDoc(false);
         setBootstrapping(false);
         setAuthReady(true);
+        return null;
       }
-    }
-  }, []);
+
+      if (
+        !options?.force &&
+        loadedUidRef.current === nextUser.uid &&
+        loadedProfileRef.current
+      ) {
+        setBootstrapping(false);
+        setAuthReady(true);
+        return loadedProfileRef.current;
+      }
+
+      setBootstrapping(true);
+      try {
+        const isPrimary = (nextUser.email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
+        const [res, explicitAdmin] = await Promise.all([
+          bootstrapUserProfile(nextUser),
+          isPrimary ? Promise.resolve(false) : checkIsExplicitAdminDoc(nextUser.uid),
+        ]);
+        if (activeUidRef.current === nextUser.uid) {
+          loadedUidRef.current = nextUser.uid;
+          loadedProfileRef.current = res.user;
+          setProfile(res.user);
+          setSettings(res.settings);
+          setHasAdminDoc(explicitAdmin);
+        }
+        return res.user;
+      } catch (err) {
+        if (activeUidRef.current === nextUser.uid) {
+          loadedUidRef.current = null;
+          loadedProfileRef.current = null;
+          setBootstrapError(err instanceof Error ? err.message : 'Failed to load Firebase profile.');
+        }
+        return null;
+      } finally {
+        if (activeUidRef.current === nextUser.uid || activeUidRef.current === null) {
+          setBootstrapping(false);
+          setAuthReady(true);
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let cancelled = false;
+    const hadPendingRedirect = (() => {
+      if (typeof window === 'undefined') return false;
+      try {
+        return isPendingRedirectFresh(window.sessionStorage.getItem(GOOGLE_REDIRECT_FLAG_KEY));
+      } catch {
+        return false;
+      }
+    })();
 
     // Complete any pending Google signInWithRedirect flow on mount
-    void getRedirectResult(auth)
-      .then(async (cred) => {
-        if (cancelled || !cred?.user) return;
-        try {
-          await cred.user.getIdToken();
-        } catch {
-          // Handled by syncProfileForUser
+    void (async () => {
+      try {
+        const cred = await consumeInitialRedirectResult();
+        if (cancelled) return;
+
+        if (cred?.user) {
+          try {
+            await cred.user.getIdToken();
+          } catch {
+            // Handled by syncProfileForUser
+          }
+          if (!cancelled) {
+            setFirebaseUser(cred.user);
+            await syncProfileForUser(cred.user);
+          }
+          return;
         }
-        if (!cancelled) {
-          setFirebaseUser(cred.user);
-          await syncProfileForUser(cred.user);
+
+        // Wait for Firebase Auth persistence hydration before concluding redirect failed
+        if (typeof auth.authStateReady === 'function') {
+          await auth.authStateReady();
         }
-      })
-      .catch((err) => {
+        if (cancelled) return;
+
+        if (auth.currentUser) {
+          setFirebaseUser(auth.currentUser);
+          await syncProfileForUser(auth.currentUser);
+          return;
+        }
+
+        if (hadPendingRedirect && !redirectFailureReported) {
+          redirectFailureReported = true;
+          setBootstrapError(
+            getSilentRedirectFailureMessage({
+              currentHost: typeof window !== 'undefined' ? window.location.host : '',
+              authDomain: resolvedAuthDomain,
+            })
+          );
+        }
+      } catch (err) {
         if (!cancelled) {
           setBootstrapError(
             formatFirebaseAuthError(err, 'Could not complete Google redirect sign-in.')
           );
         }
-      })
-      .finally(() => {
-        try {
-          if (typeof window !== 'undefined') {
-            window.sessionStorage.removeItem(GOOGLE_REDIRECT_FLAG_KEY);
-          }
-        } catch {
-          // Ignore storage errors
-        }
+      } finally {
         if (!cancelled) {
+          try {
+            if (typeof window !== 'undefined') {
+              window.sessionStorage.removeItem(GOOGLE_REDIRECT_FLAG_KEY);
+            }
+          } catch {
+            // Ignore storage errors
+          }
           setRedirectAuthPending(false);
         }
-      });
+      }
+    })();
 
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setFirebaseUser(nextUser);
       if (!nextUser) {
         activeUidRef.current = null;
+        loadedUidRef.current = null;
+        loadedProfileRef.current = null;
         setProfile(null);
         setSettings(null);
         setHasAdminDoc(false);
@@ -223,19 +299,22 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
   const signInWithGoogle = useCallback(
     async (options?: { preferRedirect?: boolean }): Promise<UserProfile | null> => {
-      setBootstrapError(null);
       const embedded = isRunningInIframe();
+      const currentHost = typeof window !== 'undefined' ? window.location.host : '';
 
       const startRedirect = async (): Promise<null> => {
+        setBootstrapError(null);
+        inflightRedirectResult = null;
+        redirectFailureReported = false;
         try {
           if (typeof window !== 'undefined') {
-            window.sessionStorage.setItem(GOOGLE_REDIRECT_FLAG_KEY, '1');
+            window.sessionStorage.setItem(GOOGLE_REDIRECT_FLAG_KEY, String(Date.now()));
           }
         } catch {
           // Ignore storage restrictions
         }
         setRedirectAuthPending(true);
-        await signInWithRedirect(auth, googleProvider);
+        await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
         return null;
       };
 
@@ -243,8 +322,13 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         return startRedirect();
       }
 
+      // Invoke signInWithPopup immediately inside the click turn before React state updates
+      // so the browser preserves user-gesture activation for window.open().
+      const popupPromise = signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
+      setBootstrapError(null);
+
       try {
-        const cred = await signInWithPopup(auth, googleProvider);
+        const cred = await popupPromise;
         try {
           await cred.user.getIdToken();
         } catch {
@@ -254,7 +338,14 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         return syncProfileForUser(cred.user);
       } catch (err) {
         const code = getFirebaseErrorCode(err);
-        if (shouldFallbackToRedirectAuth({ errorCode: code, isEmbeddedIframe: embedded })) {
+        if (
+          shouldFallbackToRedirectAuth({
+            errorCode: code,
+            isEmbeddedIframe: embedded,
+            currentHost,
+            authDomain: resolvedAuthDomain,
+          })
+        ) {
           return startRedirect();
         }
         throw err;
@@ -271,7 +362,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Ignore refresh error and proceed
     }
-    return syncProfileForUser(current);
+    return syncProfileForUser(current, { force: true });
   }, [syncProfileForUser]);
 
   const signInWithEmail = useCallback(
@@ -375,6 +466,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     setSigningOut(true);
     const uid = auth.currentUser?.uid;
     activeUidRef.current = null;
+    loadedUidRef.current = null;
+    loadedProfileRef.current = null;
     try {
       if (uid && auth.currentUser?.emailVerified) {
         await Promise.race([
