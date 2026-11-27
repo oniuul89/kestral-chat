@@ -16,6 +16,7 @@ function HomeContent() {
   const {
     authReady,
     bootstrapping,
+    redirectAuthPending,
     signingOut,
     isAdmin,
     firebaseUser,
@@ -27,7 +28,7 @@ function HomeContent() {
   } = useFirebaseAuth();
 
   useEffect(() => {
-    if (!authReady || bootstrapping) return;
+    if (!authReady || bootstrapping || redirectAuthPending) return;
     if (!firebaseUser) {
       router.replace('/auth/signin');
       return;
@@ -39,15 +40,21 @@ function HomeContent() {
     if (profile && !profile.onboardingCompleted) {
       router.replace('/onboarding');
     }
-  }, [authReady, bootstrapping, firebaseUser, profile, router]);
+  }, [authReady, bootstrapping, redirectAuthPending, firebaseUser, profile, router]);
 
-  if (!authReady || bootstrapping || signingOut) {
+  if (!authReady || bootstrapping || redirectAuthPending || signingOut) {
     return (
       <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col items-center justify-center gap-4 p-6">
         <KestrelLogo size={42} showWordmark />
         <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
           <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)]" aria-hidden="true" />
-          <span>{signingOut ? 'Signing out…' : 'Connecting to Kestrel…'}</span>
+          <span>
+            {signingOut
+              ? 'Signing out…'
+              : redirectAuthPending
+                ? 'Completing Google sign-in…'
+                : 'Connecting to Kestrel…'}
+          </span>
         </div>
       </div>
     );

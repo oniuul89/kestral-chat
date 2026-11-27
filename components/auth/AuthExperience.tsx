@@ -21,6 +21,7 @@ import {
   formatFirebaseAuthError,
   useFirebaseAuth,
 } from '@/components/providers/FirebaseProvider';
+import { isRunningInIframe } from '@/lib/messaging/alerts';
 
 export type AuthMode = 'signin' | 'signup' | 'forgot' | 'verify' | 'reset';
 
@@ -33,6 +34,7 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
   const {
     authReady,
     bootstrapping,
+    redirectAuthPending,
     firebaseUser,
     profile,
     bootstrapError,
@@ -63,6 +65,7 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [oobCode, setOobCode] = useState<string | null>(null);
+  const [showRedirectOption, setShowRedirectOption] = useState(false);
 
   // Derive active mode without cascading setState effects
   const effectiveMode: AuthMode =
@@ -137,16 +140,19 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
     setMode(next);
   };
 
-  const handleGoogleAuth = async () => {
+  const handleGoogleAuth = async (preferRedirect = false) => {
     setError(null);
     setNotice(null);
     setGooglePending(true);
     try {
-      const userProfile = await signInWithGoogle();
+      const userProfile = await signInWithGoogle({ preferRedirect });
       if (userProfile) {
         router.replace(userProfile.onboardingCompleted ? '/' : '/onboarding');
       }
     } catch (err) {
+      if (!isRunningInIframe()) {
+        setShowRedirectOption(true);
+      }
       setError(formatFirebaseAuthError(err, 'Could not complete Google sign-in.'));
     } finally {
       setGooglePending(false);
@@ -308,7 +314,7 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
   };
 
   const activeError = error || bootstrapError;
-  const isBusy = submitting || googlePending || bootstrapping || !authReady;
+  const isBusy = submitting || googlePending || bootstrapping || redirectAuthPending || !authReady;
   const pendingEmail = firebaseUser?.email || email.trim();
 
   const headerCopy =
@@ -506,13 +512,23 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
             <AuthDivider />
 
             <GoogleContinueButton
-              onClick={handleGoogleAuth}
+              onClick={() => void handleGoogleAuth(false)}
               disabled={isBusy}
-              pending={googlePending}
+              pending={googlePending || redirectAuthPending}
               authReady={authReady}
               bootstrapping={bootstrapping}
               testId="google-signin-button"
             />
+            {showRedirectOption && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleGoogleAuth(true)}
+                className="w-full h-10 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-canvas)] text-xs font-semibold text-[var(--text-primary)] transition-colors disabled:opacity-60"
+              >
+                Continue with Google (no popup)
+              </button>
+            )}
           </div>
         )}
 
@@ -637,13 +653,23 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
             <AuthDivider />
 
             <GoogleContinueButton
-              onClick={handleGoogleAuth}
+              onClick={() => void handleGoogleAuth(false)}
               disabled={isBusy}
-              pending={googlePending}
+              pending={googlePending || redirectAuthPending}
               authReady={authReady}
               bootstrapping={bootstrapping}
               testId="google-signup-button"
             />
+            {showRedirectOption && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleGoogleAuth(true)}
+                className="w-full h-10 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-canvas)] text-xs font-semibold text-[var(--text-primary)] transition-colors disabled:opacity-60"
+              >
+                Continue with Google (no popup)
+              </button>
+            )}
           </div>
         )}
 

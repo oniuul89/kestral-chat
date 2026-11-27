@@ -5,54 +5,32 @@ import {
   applyActionCode,
   confirmPasswordReset,
   createUserWithEmailAndPassword,
+  getRedirectResult,
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut as firebaseSignOut,
   updateProfile,
   type User as FirebaseUser,
 } from 'firebase/auth';
 import { auth, googleProvider, testConnection } from '@/lib/firebase/client';
+import {
+  formatFirebaseAuthError,
+  getFirebaseErrorCode,
+  shouldFallbackToRedirectAuth,
+} from '@/lib/firebase/auth-helpers';
 import { bootstrapUserProfile, updatePresence } from '@/lib/firebase/messaging';
 import { checkIsExplicitAdminDoc } from '@/lib/firebase/admin';
 import { isPlatformAdminUser, PRIMARY_ADMIN_EMAIL } from '@/lib/admin/analytics';
+import { isRunningInIframe } from '@/lib/messaging/alerts';
 import type { UserProfile, UserSettings } from '@/types/messaging';
 
-export function formatFirebaseAuthError(err: unknown, fallback = 'Authentication failed.'): string {
-  const code =
-    err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
+export { formatFirebaseAuthError };
 
-  switch (code) {
-    case 'auth/operation-not-allowed':
-      return 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method → Email/Password). Enable it there or Continue with Google.';
-    case 'auth/email-already-in-use':
-      return 'An account with this email already exists. Switch to Sign in to continue.';
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
-      return 'Incorrect email or password. Double-check your credentials or reset your password.';
-    case 'auth/weak-password':
-      return 'Password must be at least 6 characters long.';
-    case 'auth/invalid-email':
-      return 'Please enter a valid email address.';
-    case 'auth/too-many-requests':
-      return 'Too many attempts. Please wait a moment before trying again.';
-    case 'auth/popup-closed-by-user':
-    case 'auth/cancelled-popup-request':
-      return 'Google sign-in window was closed before completing.';
-    case 'auth/popup-blocked':
-      return 'Popups are blocked by your browser. Please allow popups for this site and try again.';
-    case 'auth/unauthorized-domain':
-      return 'This preview domain is not yet authorized in Firebase Authentication settings.';
-    case 'auth/expired-action-code':
-    case 'auth/invalid-action-code':
-      return 'This verification or reset link has expired or already been used.';
-    default:
-      return err instanceof Error && err.message ? err.message : fallback;
-  }
-}
+const GOOGLE_REDIRECT_FLAG_KEY = 'kestrel_google_redirect_pending';
 
 export interface EmailSignInResult {
   user: FirebaseUser;
@@ -72,9 +50,10 @@ interface FirebaseContextValue {
   isAdmin: boolean;
   authReady: boolean;
   bootstrapping: boolean;
+  redirectAuthPending: boolean;
   signingOut: boolean;
   bootstrapError: string | null;
-  signInWithGoogle: () => Promise<UserProfile | null>;
+  signInWithGoogle: (options?: { preferRedirect?: boolean }) => Promise<UserProfile | null>;
   signInWithEmail: (email: string, password: string) => Promise<EmailSignInResult>;
   signUpWithEmail: (payload: {
     displayName: string;
@@ -102,6 +81,14 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [hasAdminDoc, setHasAdminDoc] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
+  const [redirectAuthPending, setRedirectAuthPending] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.sessionStorage.getItem(GOOGLE_REDIRECT_FLAG_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [signingOut, setSigningOut] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const activeUidRef = useRef<string | null>(null);
@@ -150,6 +137,42 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+
+    // Complete any pending Google signInWithRedirect flow on mount
+    void getRedirectResult(auth)
+      .then(async (cred) => {
+        if (cancelled || !cred?.user) return;
+        try {
+          await cred.user.getIdToken();
+        } catch {
+          // Handled by syncProfileForUser
+        }
+        if (!cancelled) {
+          setFirebaseUser(cred.user);
+          await syncProfileForUser(cred.user);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setBootstrapError(
+            formatFirebaseAuthError(err, 'Could not complete Google redirect sign-in.')
+          );
+        }
+      })
+      .finally(() => {
+        try {
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.removeItem(GOOGLE_REDIRECT_FLAG_KEY);
+          }
+        } catch {
+          // Ignore storage errors
+        }
+        if (!cancelled) {
+          setRedirectAuthPending(false);
+        }
+      });
+
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
       setFirebaseUser(nextUser);
       if (!nextUser) {
@@ -157,7 +180,6 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         setProfile(null);
         setSettings(null);
         setHasAdminDoc(false);
-        setBootstrapError(null);
         setBootstrapping(false);
         setAuthReady(true);
         return;
@@ -166,7 +188,10 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       await syncProfileForUser(nextUser);
     });
 
-    return () => unsub();
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [syncProfileForUser]);
 
   // Online presence heartbeat & visibility tracking (verified accounts only)
@@ -196,17 +221,47 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     };
   }, [firebaseUser]);
 
-  const signInWithGoogle = useCallback(async (): Promise<UserProfile | null> => {
-    setBootstrapError(null);
-    const cred = await signInWithPopup(auth, googleProvider);
-    try {
-      await cred.user.getIdToken();
-    } catch {
-      // Let syncProfileForUser surface any auth failure
-    }
-    setFirebaseUser(cred.user);
-    return syncProfileForUser(cred.user);
-  }, [syncProfileForUser]);
+  const signInWithGoogle = useCallback(
+    async (options?: { preferRedirect?: boolean }): Promise<UserProfile | null> => {
+      setBootstrapError(null);
+      const embedded = isRunningInIframe();
+
+      const startRedirect = async (): Promise<null> => {
+        try {
+          if (typeof window !== 'undefined') {
+            window.sessionStorage.setItem(GOOGLE_REDIRECT_FLAG_KEY, '1');
+          }
+        } catch {
+          // Ignore storage restrictions
+        }
+        setRedirectAuthPending(true);
+        await signInWithRedirect(auth, googleProvider);
+        return null;
+      };
+
+      if (options?.preferRedirect && !embedded) {
+        return startRedirect();
+      }
+
+      try {
+        const cred = await signInWithPopup(auth, googleProvider);
+        try {
+          await cred.user.getIdToken();
+        } catch {
+          // Let syncProfileForUser surface any auth failure
+        }
+        setFirebaseUser(cred.user);
+        return syncProfileForUser(cred.user);
+      } catch (err) {
+        const code = getFirebaseErrorCode(err);
+        if (shouldFallbackToRedirectAuth({ errorCode: code, isEmbeddedIframe: embedded })) {
+          return startRedirect();
+        }
+        throw err;
+      }
+    },
+    [syncProfileForUser]
+  );
 
   const retryBootstrap = useCallback(async (): Promise<UserProfile | null> => {
     const current = auth.currentUser;
@@ -356,6 +411,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         isAdmin,
         authReady,
         bootstrapping,
+        redirectAuthPending,
         signingOut,
         bootstrapError,
         signInWithGoogle,
