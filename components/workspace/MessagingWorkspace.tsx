@@ -82,6 +82,7 @@ import type {
   ConversationSummary,
   MessageItem,
   MessageType,
+  PublicProfile,
   UserProfile,
   UserSettings,
 } from '@/types/messaging';
@@ -165,6 +166,7 @@ export function MessagingWorkspace({
   const lastMarkedDeliveredMsgIdByConvRef = useRef<Map<string, string>>(new Map());
   const callSignalUnsubsRef = useRef<Map<string, () => void>>(new Map());
   const initialConvSyncDoneRef = useRef(false);
+  const pendingSelectConvRef = useRef<{ id: string; type: 'direct' | 'group' } | null>(null);
 
   // WebRTC call state (FIFO signal queue so batched ICE candidates are never dropped)
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
@@ -176,6 +178,7 @@ export function MessagingWorkspace({
   const callOverlayStatusRef = useRef<ActiveCallSession['status'] | null>(null);
   const pushToastRef = useRef(pushToast);
   const userRef = useRef<UserProfile>(user);
+  const conversationsRef = useRef<ConversationSummary[]>(conversations);
 
   useEffect(() => {
     activeCallRef.current = activeCall;
@@ -189,6 +192,10 @@ export function MessagingWorkspace({
   useEffect(() => {
     userRef.current = user;
   }, [user]);
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
 
   // Background-tab alert tracking
   const [backgroundUnreadCount, setBackgroundUnreadCount] = useState(0);
@@ -390,11 +397,24 @@ export function MessagingWorkspace({
         setConversations(nextConvs);
         setClearedBeforeByConv(nextCleared);
 
-        setActiveInboxConvId((curr) => {
-          if (curr && nextConvs.some((c) => c.id === curr)) return curr;
-          return nextConvs[0]?.id ?? null;
-        });
-        setActiveGroupConvId((curr) => reconcileActiveGroupId(nextConvs, curr));
+        const pending = pendingSelectConvRef.current;
+        if (pending && nextConvs.some((c) => c.id === pending.id)) {
+          pendingSelectConvRef.current = null;
+          setActiveInboxConvId(pending.id);
+          if (pending.type === 'group') {
+            setActiveGroupConvId(pending.id);
+          }
+        } else {
+          setActiveInboxConvId((curr) => {
+            if (pending && curr === pending.id) return curr;
+            if (curr && nextConvs.some((c) => c.id === curr)) return curr;
+            return nextConvs[0]?.id ?? null;
+          });
+          setActiveGroupConvId((curr) => {
+            if (pending?.type === 'group' && curr === pending.id) return curr;
+            return reconcileActiveGroupId(nextConvs, curr);
+          });
+        }
 
         // Notify and mark delivered when new messages arrive in background chats
         for (const c of nextConvs) {
@@ -648,12 +668,21 @@ export function MessagingWorkspace({
               }).catch(() => undefined);
             }
 
+            const resolvedCallerAvatar =
+              fromAvatarUrl ||
+              conversationsRef.current
+                .find((c) => c.id === conversationId)
+                ?.members.find((m) => m.userId === fromUserId)?.avatarUrl ||
+              conversationsRef.current.find((c) => c.peerUser?.id === fromUserId)?.peerUser
+                ?.avatarUrl ||
+              null;
+
             const nextSession: ActiveCallSession = {
               callId: incomingCallId,
               conversationId,
               peerUserId: fromUserId,
               peerName: fromDisplayName,
-              peerAvatarUrl: fromAvatarUrl,
+              peerAvatarUrl: resolvedCallerAvatar,
               callKind: 'audio',
               direction: 'incoming',
               status: 'ringing',
@@ -703,14 +732,55 @@ export function MessagingWorkspace({
     const optimistic = optimisticMessagesByConv[activeConvId] ?? [];
     const failed = failedMessagesByConv[activeConvId] ?? [];
     const combined = mergeMessagesWithOptimistic(base, optimistic, failed);
-    if (!inChatSearch.trim()) return combined;
+
+    // Overlay live member profiles (and our own latest profile) so avatar/name changes reflect immediately
+    const liveMemberById = new Map<string, { displayName: string; avatarUrl: string | null }>();
+    liveMemberById.set(user.id, { displayName: user.displayName, avatarUrl: user.avatarUrl });
+    if (activeConversation) {
+      for (const m of activeConversation.members) {
+        if (m.userId !== user.id) {
+          liveMemberById.set(m.userId, { displayName: m.displayName, avatarUrl: m.avatarUrl });
+        }
+      }
+      if (activeConversation.peerUser) {
+        liveMemberById.set(activeConversation.peerUser.id, {
+          displayName: activeConversation.peerUser.displayName,
+          avatarUrl: activeConversation.peerUser.avatarUrl,
+        });
+      }
+    }
+
+    const enriched = combined.map((m) => {
+      const live = liveMemberById.get(m.senderId);
+      if (!live) return m;
+      if (live.displayName === m.senderName && live.avatarUrl === m.senderAvatarUrl) {
+        return m;
+      }
+      return {
+        ...m,
+        senderName: live.displayName,
+        senderAvatarUrl: live.avatarUrl,
+      };
+    });
+
+    if (!inChatSearch.trim()) return enriched;
     const q = inChatSearch.trim().toLowerCase();
-    return combined.filter(
+    return enriched.filter(
       (m) =>
         m.body.toLowerCase().includes(q) ||
         m.attachments.some((a) => a.fileName.toLowerCase().includes(q))
     );
-  }, [messagesByConv, optimisticMessagesByConv, failedMessagesByConv, activeConvId, inChatSearch]);
+  }, [
+    messagesByConv,
+    optimisticMessagesByConv,
+    failedMessagesByConv,
+    activeConvId,
+    activeConversation,
+    user.id,
+    user.displayName,
+    user.avatarUrl,
+    inChatSearch,
+  ]);
 
   const totalUnread = useMemo(
     () => conversations.reduce((sum, c) => sum + c.unreadCount, 0),
@@ -892,6 +962,7 @@ export function MessagingWorkspace({
   const handleStartDirectChat = async (targetUserId: string) => {
     try {
       const convId = await createOrOpenDirectConversation(user, targetUserId);
+      pendingSelectConvRef.current = { id: convId, type: 'direct' };
       setNavTab('chats');
       setReplyTo(null);
       setEditingMessage(null);
@@ -920,16 +991,16 @@ export function MessagingWorkspace({
     title: string;
     description: string;
     memberIds: string[];
+    avatarUrl?: string | null;
   }) => {
     if (!platformConfig.allowGroupCreation && !isAdmin) {
-      pushToast({
-        title: 'Group creation is currently disabled by the administrator.',
-        tone: 'error',
-      });
-      return;
+      const msg = 'Group creation is currently disabled by the administrator.';
+      pushToast({ title: msg, tone: 'error' });
+      throw new Error(msg);
     }
     try {
       const convId = await createGroupConversation(user, payload);
+      pendingSelectConvRef.current = { id: convId, type: 'group' };
       setReplyTo(null);
       setEditingMessage(null);
       setActiveGroupConvId(convId);
@@ -938,11 +1009,11 @@ export function MessagingWorkspace({
         setNavTab('chats');
       }
       setMobileChatOpen(true);
+      pushToast({ title: 'Group created', tone: 'success' });
     } catch (err) {
-      pushToast({
-        title: err instanceof Error ? err.message : 'Could not create group',
-        tone: 'error',
-      });
+      const msg = err instanceof Error ? err.message : 'Could not create group';
+      pushToast({ title: msg, tone: 'error' });
+      throw err instanceof Error ? err : new Error(msg);
     }
   };
 
@@ -956,6 +1027,7 @@ export function MessagingWorkspace({
         clearHistory?: boolean;
         title?: string;
         description?: string;
+        avatarUrl?: string;
       },
       toastMsg?: string
     ) => {
@@ -980,6 +1052,13 @@ export function MessagingWorkspace({
   const showConversationList = effectiveTab === 'chats' || effectiveTab === 'groups';
   const hasAnyGroups = useMemo(
     () => conversations.some((c) => c.type === 'group'),
+    [conversations]
+  );
+  const recentPeers = useMemo<PublicProfile[]>(
+    () =>
+      conversations
+        .filter((c) => c.type === 'direct' && Boolean(c.peerUser))
+        .map((c) => c.peerUser!),
     [conversations]
   );
   const activeBanner = platformConfig.announcementBanner.trim();
@@ -1170,6 +1249,7 @@ export function MessagingWorkspace({
                   key={activeConversation.id}
                   conversationId={activeConversation.id}
                   messages={activeMessages}
+                  members={activeConversation.members}
                   currentUserId={user.id}
                   isGroup={activeConversation.type === 'group'}
                   lastReadAt={activeConversation.lastReadAt}
@@ -1344,6 +1424,14 @@ export function MessagingWorkspace({
                 onUpdateGroupMeta={async (title, description) => {
                   await patchConversation(activeConversation.id, { title, description }, 'Group updated');
                 }}
+                onUpdateGroupAvatar={async (avatarUrl) => {
+                  await patchConversation(
+                    activeConversation.id,
+                    { avatarUrl },
+                    avatarUrl ? 'Group photo updated' : 'Group photo removed'
+                  );
+                }}
+                onNotifyError={(msg) => pushToast({ title: msg, tone: 'error' })}
               />
             )}
           </AnimatePresence>
@@ -1355,6 +1443,7 @@ export function MessagingWorkspace({
       {/* Modals & Call Overlay */}
       <NewDirectModal
         open={newDirectOpen}
+        conversations={conversations}
         onClose={() => setNewDirectOpen(false)}
         onStartDirect={handleStartDirectChat}
       />
@@ -1362,6 +1451,7 @@ export function MessagingWorkspace({
         open={newGroupOpen}
         onClose={() => setNewGroupOpen(false)}
         onCreateGroup={handleCreateGroup}
+        recentPeers={recentPeers}
       />
       <ForwardModal
         message={forwardTarget}

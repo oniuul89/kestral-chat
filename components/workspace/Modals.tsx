@@ -1,15 +1,17 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Check, CheckCheck, Download, Loader2, Search, X } from 'lucide-react';
+import { Camera, Check, CheckCheck, Download, Loader2, Search, Trash2, X } from 'lucide-react';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { formatMessageTime } from '@/lib/messaging/formatters';
 import {
   BLUEPRINT_LIMITS,
+  listDiscoverableUsers,
   searchUsersByUsername,
   subscribeContacts,
 } from '@/lib/firebase/messaging';
+import { mergeGroupCandidates, processAvatarImageFile } from '@/lib/messaging/avatar';
 import { useFirebaseAuth } from '@/components/providers/FirebaseProvider';
 import { useAttachmentUrl } from '@/hooks/useAttachmentUrl';
 import { triggerAttachmentDownload } from '@/lib/firebase/attachments';
@@ -22,32 +24,51 @@ import type {
 
 export function NewDirectModal({
   open,
+  conversations = [],
   onClose,
   onStartDirect,
 }: {
   open: boolean;
+  conversations?: ConversationSummary[];
   onClose: () => void;
   onStartDirect: (userId: string) => Promise<void>;
 }) {
   if (!open) return null;
-  return <NewDirectModalInner onClose={onClose} onStartDirect={onStartDirect} />;
+  return (
+    <NewDirectModalInner
+      conversations={conversations}
+      onClose={onClose}
+      onStartDirect={onStartDirect}
+    />
+  );
 }
 
 function NewDirectModalInner({
+  conversations,
   onClose,
   onStartDirect,
 }: {
+  conversations: ConversationSummary[];
   onClose: () => void;
   onStartDirect: (userId: string) => Promise<void>;
 }) {
   const { profile } = useFirebaseAuth();
   const [query, setQuery] = useState('');
   const [contacts, setContacts] = useState<PublicProfile[]>([]);
+  const [directoryUsers, setDirectoryUsers] = useState<PublicProfile[]>([]);
   const [results, setResults] = useState<PublicProfile[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loadingDirectory, setLoadingDirectory] = useState(true);
+  const [loadingSearch, setLoadingSearch] = useState(false);
 
   const contactIds = useMemo(() => new Set(contacts.map((c) => c.id)), [contacts]);
   const emptyBlocks = useMemo(() => new Set<string>(), []);
+  const recentPeers = useMemo(
+    () =>
+      conversations
+        .filter((c) => c.type === 'direct' && c.peerUser && !c.peerUser.isBlocked)
+        .map((c) => c.peerUser!),
+    [conversations]
+  );
 
   useEffect(() => {
     if (!profile?.id) return;
@@ -55,22 +76,49 @@ function NewDirectModalInner({
   }, [profile?.id]);
 
   useEffect(() => {
+    if (!profile?.id) return;
+    let active = true;
+    listDiscoverableUsers(profile.id, new Set(), emptyBlocks, 40)
+      .then((users) => {
+        if (active) setDirectoryUsers(users);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) setLoadingDirectory(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [profile?.id, emptyBlocks]);
+
+  useEffect(() => {
     if (!profile?.id || query.trim().length < 2) {
       return;
     }
     const t = setTimeout(async () => {
-      setLoading(true);
+      setLoadingSearch(true);
       try {
         const users = await searchUsersByUsername(query, profile.id, contactIds, emptyBlocks);
         setResults(users);
       } finally {
-        setLoading(false);
+        setLoadingSearch(false);
       }
     }, 200);
     return () => clearTimeout(t);
   }, [query, profile?.id, contactIds, emptyBlocks]);
 
-  const list = query.trim().length >= 2 ? results : contacts;
+  const list = useMemo(() => {
+    const merged = mergeGroupCandidates({
+      currentUserId: profile?.id ?? '',
+      contacts,
+      recentPeers,
+      directoryUsers: query.trim().length >= 2 ? [...results, ...directoryUsers] : directoryUsers,
+      searchQuery: query,
+    });
+    return merged;
+  }, [profile?.id, contacts, recentPeers, directoryUsers, results, query]);
+
+  const loading = loadingSearch || (loadingDirectory && list.length === 0);
 
   return (
     <Dialog.Root open onOpenChange={(v) => !v && onClose()}>
@@ -111,9 +159,9 @@ function NewDirectModalInner({
               </div>
             ) : list.length === 0 ? (
               <p className="py-6 text-center text-xs text-[var(--text-muted)]">
-                {query.trim().length >= 2
+                {query.trim().length >= 1
                   ? 'No users found matching that query.'
-                  : 'Type a username above to find someone.'}
+                  : 'No other users found yet.'}
               </p>
             ) : (
               list.map((u) => (
@@ -152,30 +200,58 @@ export function NewGroupModal({
   open,
   onClose,
   onCreateGroup,
+  recentPeers = [],
 }: {
   open: boolean;
   onClose: () => void;
-  onCreateGroup: (payload: { title: string; description: string; memberIds: string[] }) => Promise<void>;
+  onCreateGroup: (payload: {
+    title: string;
+    description: string;
+    memberIds: string[];
+    avatarUrl?: string | null;
+  }) => Promise<void>;
+  recentPeers?: PublicProfile[];
 }) {
   if (!open) return null;
-  return <NewGroupModalInner onClose={onClose} onCreateGroup={onCreateGroup} />;
+  return (
+    <NewGroupModalInner
+      onClose={onClose}
+      onCreateGroup={onCreateGroup}
+      recentPeers={recentPeers}
+    />
+  );
 }
 
 function NewGroupModalInner({
   onClose,
   onCreateGroup,
+  recentPeers,
 }: {
   onClose: () => void;
-  onCreateGroup: (payload: { title: string; description: string; memberIds: string[] }) => Promise<void>;
+  onCreateGroup: (payload: {
+    title: string;
+    description: string;
+    memberIds: string[];
+    avatarUrl?: string | null;
+  }) => Promise<void>;
+  recentPeers: PublicProfile[];
 }) {
   const { profile } = useFirebaseAuth();
+  const photoInputRef = useRef<HTMLInputElement>(null);
+
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [query, setQuery] = useState('');
   const [contacts, setContacts] = useState<PublicProfile[]>([]);
+  const [directoryUsers, setDirectoryUsers] = useState<PublicProfile[]>([]);
+  const [loadingDirectory, setLoadingDirectory] = useState(true);
   const [results, setResults] = useState<PublicProfile[]>([]);
+  const [searching, setSearching] = useState(false);
   const [selected, setSelected] = useState<Map<string, PublicProfile>>(new Map());
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const contactIds = useMemo(() => new Set(contacts.map((c) => c.id)), [contacts]);
   const emptyBlocks = useMemo(() => new Set<string>(), []);
@@ -186,17 +262,76 @@ function NewGroupModalInner({
   }, [profile?.id]);
 
   useEffect(() => {
-    if (!profile?.id || query.trim().length < 2) {
+    if (!profile?.id) return;
+    let cancelled = false;
+    listDiscoverableUsers(profile.id, new Set(), new Set(), 40)
+      .then((users) => {
+        if (!cancelled) setDirectoryUsers(users);
+      })
+      .catch(() => {
+        if (!cancelled) setDirectoryUsers([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDirectory(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [profile?.id]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!profile?.id || trimmed.length < 2) {
       return;
     }
+    let cancelled = false;
     const t = setTimeout(async () => {
-      const users = await searchUsersByUsername(query, profile.id, contactIds, emptyBlocks);
-      setResults(users);
+      setSearching(true);
+      try {
+        const users = await searchUsersByUsername(trimmed, profile.id, contactIds, emptyBlocks);
+        if (!cancelled) setResults(users);
+      } catch {
+        if (!cancelled) setResults([]);
+      } finally {
+        if (!cancelled) setSearching(false);
+      }
     }, 200);
-    return () => clearTimeout(t);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
   }, [query, profile?.id, contactIds, emptyBlocks]);
 
+  const baseCandidates = useMemo(
+    () =>
+      mergeGroupCandidates({
+        currentUserId: profile?.id ?? '',
+        contacts,
+        recentPeers,
+        directoryUsers,
+      }),
+    [profile?.id, contacts, recentPeers, directoryUsers]
+  );
+
+  const candidates = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return baseCandidates;
+    const localMatches = baseCandidates.filter(
+      (u) =>
+        u.displayName.toLowerCase().includes(q) ||
+        u.username.toLowerCase().includes(q)
+    );
+    if (q.length < 2) return localMatches;
+    return mergeGroupCandidates({
+      currentUserId: profile?.id ?? '',
+      contacts: localMatches,
+      recentPeers: [],
+      directoryUsers: results,
+    });
+  }, [baseCandidates, query, results, profile?.id]);
+
   const toggleUser = (u: PublicProfile) => {
+    setError(null);
     setSelected((prev) => {
       const next = new Map(prev);
       if (next.has(u.id)) next.delete(u.id);
@@ -205,13 +340,27 @@ function NewGroupModalInner({
     });
   };
 
-  const candidates = query.trim().length >= 2 ? results : contacts;
+  const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingPhoto(true);
+    setError(null);
+    try {
+      const dataUrl = await processAvatarImageFile(file);
+      setAvatarUrl(dataUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not process group photo.');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
 
   return (
     <Dialog.Root open onOpenChange={(v) => !v && onClose()}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[min(460px,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-5 shadow-xl">
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[min(480px,calc(100vw-2rem))] max-h-[90dvh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-5 shadow-xl">
           <div className="flex items-center justify-between mb-4">
             <Dialog.Title className="font-display text-lg font-bold text-[var(--text-primary)]">
               Create Group Chat
@@ -231,20 +380,100 @@ function NewGroupModalInner({
             onSubmit={async (e) => {
               e.preventDefault();
               if (!title.trim() || selected.size === 0) return;
+              setError(null);
               setSubmitting(true);
               try {
                 await onCreateGroup({
                   title: title.trim().slice(0, BLUEPRINT_LIMITS.GROUP_TITLE_MAX),
                   description: description.trim().slice(0, BLUEPRINT_LIMITS.GROUP_DESC_MAX),
                   memberIds: Array.from(selected.keys()),
+                  avatarUrl,
                 });
                 onClose();
+              } catch (err) {
+                setError(
+                  err instanceof Error ? err.message : 'Could not create group. Please try again.'
+                );
               } finally {
                 setSubmitting(false);
               }
             }}
             className="space-y-3.5"
           >
+            {error && (
+              <div
+                role="alert"
+                className="rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger)]/10 px-3.5 py-2.5 text-xs font-medium text-[var(--status-danger)]"
+              >
+                {error}
+              </div>
+            )}
+
+            {/* Optional Group Photo */}
+            <div className="flex items-center gap-3.5">
+              <button
+                type="button"
+                onClick={() => photoInputRef.current?.click()}
+                disabled={uploadingPhoto}
+                aria-label="Add group photo"
+                className="relative group rounded-full shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+              >
+                <UserAvatar
+                  name={title.trim() || 'Group'}
+                  avatarUrl={avatarUrl}
+                  size="lg"
+                  isGroup
+                />
+                <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--accent-primary)] text-white flex items-center justify-center ring-2 ring-[var(--bg-elevated)]">
+                  {uploadingPhoto ? (
+                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Camera className="w-3 h-3" aria-hidden="true" />
+                  )}
+                </span>
+              </button>
+              <div className="min-w-0 space-y-1">
+                <input
+                  ref={photoInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  onChange={handlePhotoSelect}
+                  className="hidden"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => photoInputRef.current?.click()}
+                    disabled={uploadingPhoto}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+                  >
+                    <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {uploadingPhoto
+                        ? 'Processing…'
+                        : avatarUrl
+                          ? 'Change photo'
+                          : 'Add group photo'}
+                    </span>
+                  </button>
+                  {avatarUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setAvatarUrl(null)}
+                      disabled={uploadingPhoto}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-hairline)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 transition-colors"
+                    >
+                      <Trash2 className="w-3 h-3" aria-hidden="true" />
+                      <span>Remove</span>
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Optional · everyone in the group will see this photo
+                </p>
+              </div>
+            </div>
+
             <div>
               <label htmlFor="grp-title" className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
                 Group name
@@ -256,7 +485,7 @@ function NewGroupModalInner({
                 required
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="Engineering Weekly"
+                placeholder="Friends, Family, or Team Chat"
                 className="w-full h-10 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)]"
               />
             </div>
@@ -278,22 +507,54 @@ function NewGroupModalInner({
 
             <div>
               <label htmlFor="grp-search" className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                Participants ({selected.size} selected)
+                Add participants ({selected.size} selected)
               </label>
-              <input
-                id="grp-search"
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter contacts or search username…"
-                className="w-full h-9 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 text-xs text-[var(--text-primary)]"
-              />
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="grp-search"
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Search people by name or @username…"
+                  className="w-full h-9 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-8 pr-3 text-xs text-[var(--text-primary)]"
+                />
+              </div>
             </div>
 
-            <div className="max-h-44 overflow-y-auto space-y-1 border border-[var(--border-hairline)] rounded-xl p-1.5 bg-[var(--bg-canvas)]">
-              {candidates.length === 0 ? (
-                <p className="py-4 text-center text-xs text-[var(--text-muted)]">
-                  Search by username to add participants.
+            {selected.size > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {Array.from(selected.values()).map((u) => (
+                  <span
+                    key={u.id}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] pl-1.5 pr-2 py-0.5 text-xs font-medium"
+                  >
+                    <UserAvatar name={u.displayName} avatarUrl={u.avatarUrl} size="xs" />
+                    <span className="max-w-[120px] truncate">{u.displayName}</span>
+                    <button
+                      type="button"
+                      onClick={() => toggleUser(u)}
+                      aria-label={`Remove ${u.displayName}`}
+                      className="rounded-full p-0.5 hover:bg-black/10 dark:hover:bg-white/10"
+                    >
+                      <X className="w-3 h-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="max-h-48 overflow-y-auto space-y-1 border border-[var(--border-hairline)] rounded-xl p-1.5 bg-[var(--bg-canvas)]">
+              {(loadingDirectory && candidates.length === 0) || searching ? (
+                <div className="py-5 flex items-center justify-center gap-2 text-xs text-[var(--text-muted)]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)]" />
+                  <span>Loading people…</span>
+                </div>
+              ) : candidates.length === 0 ? (
+                <p className="py-5 text-center text-xs text-[var(--text-muted)]">
+                  {query.trim().length >= 2
+                    ? 'No people found matching that search.'
+                    : 'No other users available yet. Search by @username above.'}
                 </p>
               ) : (
                 candidates.map((u) => {
@@ -308,10 +569,20 @@ function NewGroupModalInner({
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <UserAvatar name={u.displayName} avatarUrl={u.avatarUrl} size="xs" />
-                        <span className="text-xs font-medium text-[var(--text-primary)] truncate">
-                          {u.displayName} (@{u.username})
-                        </span>
+                        <UserAvatar
+                          name={u.displayName}
+                          avatarUrl={u.avatarUrl}
+                          size="xs"
+                          isOnline={u.isOnline}
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-[var(--text-primary)] truncate">
+                            {u.displayName}
+                          </p>
+                          <p className="text-[11px] text-[var(--text-muted)] truncate">
+                            @{u.username}
+                          </p>
+                        </div>
                       </div>
                       {checked && <Check className="w-4 h-4 text-[var(--accent-primary)] shrink-0" />}
                     </button>
@@ -330,11 +601,11 @@ function NewGroupModalInner({
               </button>
               <button
                 type="submit"
-                disabled={submitting || !title.trim() || selected.size === 0}
-                className="h-10 px-4 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+                disabled={submitting || uploadingPhoto || !title.trim() || selected.size === 0}
+                className="h-10 px-4 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 transition-colors"
               >
                 {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                Create Group
+                <span>{submitting ? 'Creating…' : 'Create Group'}</span>
               </button>
             </div>
           </form>

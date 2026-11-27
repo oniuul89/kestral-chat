@@ -11,17 +11,18 @@ import {
   Moon,
   ShieldCheck,
   Sun,
+  Trash2,
 } from 'lucide-react';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { PWAInstallButton } from '@/components/pwa/PWAInstallButton';
 import { useTheme } from '@/components/providers/ThemeProvider';
-import { useFirebaseAuth } from '@/components/providers/FirebaseProvider';
 import {
   BLUEPRINT_LIMITS,
   normalizeUsernameInput,
   updateUserProfile,
   updateUserSettings,
 } from '@/lib/firebase/messaging';
+import { processAvatarImageFile } from '@/lib/messaging/avatar';
 import {
   classifyHostEnvironment,
   getNotificationEnvStatus,
@@ -53,7 +54,6 @@ export function SettingsView({
   onNotify,
 }: SettingsViewProps) {
   const { setTheme } = useTheme();
-  const { getIdToken } = useFirebaseAuth();
   const avatarInputRef = useRef<HTMLInputElement>(null);
 
   const [displayName, setDisplayName] = useState(user.displayName);
@@ -97,35 +97,48 @@ export function SettingsView({
 
   const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setUploadingAvatar(true);
     try {
-      const token = await getIdToken();
-      if (!token) {
-        onNotify('Authentication required to upload avatar', 'error');
-        return;
-      }
-      const fd = new FormData();
-      fd.append('file', file);
-      const res = await fetch('/api/profile/avatar', {
-        method: 'POST',
-        headers: { 'X-Firebase-Auth': token },
-        body: fd,
+      const dataUrl = await processAvatarImageFile(file);
+      const updated = await updateUserProfile(user.id, user, {
+        displayName: displayName.trim() || user.displayName,
+        username: normalizeUsernameInput(username || user.username),
+        bio,
+        avatarUrl: dataUrl,
       });
-      let json: { avatarUrl?: string; error?: string } = {};
-      try {
-        json = (await res.json()) as { avatarUrl?: string; error?: string };
-      } catch {
-        // Non-JSON response
-      }
-      if (!res.ok || !json.avatarUrl) {
-        onNotify(json.error || `Avatar upload failed (${res.status})`, 'error');
-        return;
-      }
-      setAvatarUrl(json.avatarUrl);
-      onNotify('Avatar uploaded — save profile to apply', 'info');
-    } catch {
-      onNotify('Network error uploading avatar', 'error');
+      setAvatarUrl(updated.avatarUrl);
+      onUserUpdated(updated);
+      onNotify('Profile photo updated', 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Could not update profile photo',
+        'error'
+      );
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
+  const handleRemoveAvatar = async () => {
+    if (!avatarUrl || uploadingAvatar) return;
+    setUploadingAvatar(true);
+    try {
+      const updated = await updateUserProfile(user.id, user, {
+        displayName: displayName.trim() || user.displayName,
+        username: normalizeUsernameInput(username || user.username),
+        bio,
+        avatarUrl: null,
+      });
+      setAvatarUrl(null);
+      onUserUpdated(updated);
+      onNotify('Profile photo removed', 'info');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Could not remove profile photo',
+        'error'
+      );
     } finally {
       setUploadingAvatar(false);
     }
@@ -290,9 +303,25 @@ export function SettingsView({
           </h2>
 
           <form onSubmit={handleSaveProfile} className="space-y-4">
-            <div className="flex items-center gap-4">
-              <UserAvatar name={displayName || user.displayName} avatarUrl={avatarUrl} size="xl" />
-              <div>
+            <div className="flex flex-wrap items-center gap-4">
+              <button
+                type="button"
+                onClick={() => avatarInputRef.current?.click()}
+                disabled={uploadingAvatar}
+                aria-label="Change profile photo"
+                title="Change profile photo"
+                className="relative group rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] disabled:opacity-60"
+              >
+                <UserAvatar name={displayName || user.displayName} avatarUrl={avatarUrl} size="xl" />
+                <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--accent-primary)] text-white flex items-center justify-center ring-2 ring-[var(--bg-canvas)] shadow-xs group-hover:scale-105 transition-transform">
+                  {uploadingAvatar ? (
+                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Camera className="w-3 h-3" aria-hidden="true" />
+                  )}
+                </span>
+              </button>
+              <div className="min-w-0 space-y-1.5">
                 <input
                   ref={avatarInputRef}
                   type="file"
@@ -300,20 +329,41 @@ export function SettingsView({
                   onChange={handleAvatarUpload}
                   className="hidden"
                 />
-                <button
-                  type="button"
-                  onClick={() => avatarInputRef.current?.click()}
-                  disabled={uploadingAvatar}
-                  className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
-                >
-                  {uploadingAvatar ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => avatarInputRef.current?.click()}
+                    disabled={uploadingAvatar}
+                    className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-60 transition-colors"
+                  >
+                    {uploadingAvatar ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {uploadingAvatar
+                        ? 'Saving photo…'
+                        : avatarUrl
+                          ? 'Change photo'
+                          : 'Add photo'}
+                    </span>
+                  </button>
+                  {avatarUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveAvatar()}
+                      disabled={uploadingAvatar}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-2 text-xs font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 disabled:opacity-60 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Remove</span>
+                    </button>
                   )}
-                  Change photo
-                </button>
-                <p className="mt-1 text-[11px] text-[var(--text-muted)]">{user.email}</p>
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  {user.email} · PNG, JPG, WebP, or GIF up to 8 MB
+                </p>
               </div>
             </div>
 
@@ -685,7 +735,7 @@ export function SettingsView({
             Accounts are authenticated via Firebase Authentication (Email/Password with email verification or Google Sign-In). Conversations, messages, reactions, and call signaling sync in real time over Cloud Firestore with security rules enforcing conversation membership, schema validation, and PII isolation.
           </p>
           <p className="text-[11px] text-[var(--text-muted)]">
-            WebRTC calling uses STUN ICE negotiation{process.env.NEXT_PUBLIC_TURN_URL ? ' with configured TURN relay' : ' (no TURN relay configured; strict symmetric NATs may require TURN)'}.
+            WebRTC calling uses multi-provider STUN ICE negotiation with automatic TURN relay fallback for strict mobile and firewall networks.
           </p>
         </section>
       </div>

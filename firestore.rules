@@ -66,6 +66,17 @@ service cloud.firestore {
         !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blocks/$(targetUserId));
     }
 
+    function isValidAvatarField(url, maxLen) {
+      return url is string &&
+        url.size() <= maxLen &&
+        (
+          url == '' ||
+          url.matches('^https?://.*') ||
+          url.matches('^/api/profile/avatar/.*') ||
+          url.matches('^data:image/(jpeg|jpg|png|webp|gif);base64,.*')
+        );
+    }
+
     // Validation Blueprints (synchronized with firebase-blueprint.json)
     function isValidUserPublicProfile(data, userId) {
       return data.keys().hasAll([
@@ -87,8 +98,7 @@ service cloud.firestore {
         data.displayName is string &&
         data.displayName.size() >= 1 &&
         data.displayName.size() <= 60 &&
-        data.avatarUrl is string &&
-        data.avatarUrl.size() <= 500 &&
+        isValidAvatarField(data.avatarUrl, 65000) &&
         data.bio is string &&
         data.bio.size() <= 240 &&
         data.onboardingCompleted is bool &&
@@ -191,8 +201,7 @@ service cloud.firestore {
         data.title.size() <= 80 &&
         data.description is string &&
         data.description.size() <= 280 &&
-        data.avatarUrl is string &&
-        data.avatarUrl.size() <= 500 &&
+        isValidAvatarField(data.avatarUrl, 65000) &&
         data.directPairKey is string &&
         data.directPairKey.size() <= 260 &&
         data.createdBy is string &&
@@ -229,8 +238,7 @@ service cloud.firestore {
         data.username is string &&
         data.username.size() >= 3 &&
         data.username.size() <= 24 &&
-        data.avatarUrl is string &&
-        data.avatarUrl.size() <= 500 &&
+        isValidAvatarField(data.avatarUrl, 65000) &&
         data.role in ['owner', 'admin', 'member'] &&
         data.joinedAt is timestamp &&
         (!('lastDeliveredAt' in data) || data.lastDeliveredAt is timestamp) &&
@@ -639,10 +647,21 @@ service cloud.firestore {
               isNotBlocked(memberId)
             ) ||
             (
+              !exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+              existsAfter(/databases/$(database)/documents/conversations/$(conversationId)) &&
+              getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group' &&
+              getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.createdBy == request.auth.uid &&
+              existsAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid)) &&
+              getAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid)).data.role == 'owner' &&
+              incoming().role == 'member' &&
+              isNotBlocked(memberId)
+            ) ||
+            (
               exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
               get(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group' &&
               isConversationAdmin(conversationId) &&
-              incoming().role == 'member'
+              incoming().role == 'member' &&
+              isNotBlocked(memberId)
             )
           );
 

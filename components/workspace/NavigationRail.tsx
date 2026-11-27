@@ -148,8 +148,8 @@ export function NavigationRail({
           <button
             type="button"
             onClick={() => onSelectTab('settings')}
-            aria-label={`Profile settings for ${currentUser.displayName}`}
-            title={currentUser.displayName}
+            aria-label={`Edit profile & photo for ${currentUser.displayName}`}
+            title="Edit profile & photo"
             className="w-full rounded-xl flex flex-col lg:flex-row items-center justify-center lg:justify-start gap-1 lg:gap-2.5 px-1.5 lg:px-2.5 py-2 hover:bg-[var(--bg-surface)] transition-colors min-w-0 text-left"
           >
             <UserAvatar

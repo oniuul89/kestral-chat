@@ -1,7 +1,8 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import { Users } from 'lucide-react';
+import { isSafeAvatarUrl } from '@/lib/messaging/avatar';
 
 interface UserAvatarProps {
   name: string;
@@ -57,17 +58,22 @@ export function UserAvatar({
   isGroup = false,
   className = '',
 }: UserAvatarProps) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const dims = SIZE_MAP[size];
   const dotDims = DOT_MAP[size];
   const tone = PALETTE[getToneIndex(name)];
 
+  const safeSrc =
+    avatarUrl && avatarUrl !== failedUrl && isSafeAvatarUrl(avatarUrl) ? avatarUrl : null;
+
   return (
     <div className={`relative inline-flex shrink-0 ${className}`}>
-      {avatarUrl ? (
+      {safeSrc ? (
         <img
-          src={avatarUrl}
+          src={safeSrc}
           alt={name}
           referrerPolicy="no-referrer"
+          onError={() => setFailedUrl(avatarUrl ?? null)}
           className={`${dims} rounded-full object-cover border border-[var(--border-hairline)] bg-[var(--bg-surface)]`}
         />
       ) : (

@@ -7,6 +7,7 @@ import {
   Clock,
   MessageSquarePlus,
   Pin,
+  Plus,
   Search,
   Users,
   VolumeX,
@@ -92,26 +93,38 @@ export function ConversationSidebar({
             )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            {!isGroupsView && (
+            {isGroupsView ? (
               <button
                 type="button"
-                onClick={onOpenNewDirect}
-                aria-label="New direct message"
-                title="New Direct Message"
-                className="w-9 h-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+                onClick={onOpenNewGroup}
+                aria-label="New group chat"
+                className="h-9 px-3 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
               >
-                <MessageSquarePlus className="w-[18px] h-[18px]" aria-hidden="true" />
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>New Group</span>
               </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenNewDirect}
+                  aria-label="New direct message"
+                  title="New Direct Message"
+                  className="w-9 h-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+                >
+                  <MessageSquarePlus className="w-[18px] h-[18px]" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenNewGroup}
+                  aria-label="New group chat"
+                  title="New Group"
+                  className="w-9 h-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+                >
+                  <Users className="w-[18px] h-[18px]" aria-hidden="true" />
+                </button>
+              </>
             )}
-            <button
-              type="button"
-              onClick={onOpenNewGroup}
-              aria-label="New group chat"
-              title="New Group"
-              className="w-9 h-9 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
-            >
-              <Users className="w-[18px] h-[18px]" aria-hidden="true" />
-            </button>
           </div>
         </div>
 

@@ -34,13 +34,14 @@ import {
 import { canDeleteMessage, canEditMessage } from '@/lib/security/permissions';
 import { useAttachmentUrl } from '@/hooks/useAttachmentUrl';
 import { triggerAttachmentDownload } from '@/lib/firebase/attachments';
-import type { AttachmentItem, MessageItem } from '@/types/messaging';
+import type { AttachmentItem, ConversationMemberItem, MessageItem } from '@/types/messaging';
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '🎉', '🔥', '👀'];
 
 interface MessageListProps {
   conversationId: string;
   messages: MessageItem[];
+  members?: ConversationMemberItem[];
   currentUserId: string;
   isGroup: boolean;
   lastReadAt: string | null;
@@ -335,6 +336,7 @@ function FileAttachmentTile({
 export function MessageList({
   conversationId,
   messages,
+  members,
   currentUserId,
   isGroup,
   lastReadAt,
@@ -360,6 +362,14 @@ export function MessageList({
   const prevMsgCountRef = useRef(0);
   const prevScrollHeightRef = useRef(0);
   const restoringScrollRef = useRef(false);
+
+  const memberById = useMemo(() => {
+    const map = new Map<string, ConversationMemberItem>();
+    for (const m of members ?? []) {
+      map.set(m.userId, m);
+    }
+    return map;
+  }, [members]);
 
   const timeline = useMemo(
     () =>
@@ -510,6 +520,9 @@ export function MessageList({
 
             const isOwn = msg.senderId === currentUserId;
             const isDeleted = Boolean(msg.deletedAt);
+            const liveMember = memberById.get(msg.senderId);
+            const resolvedSenderName = liveMember?.displayName || msg.senderName;
+            const resolvedSenderAvatar = liveMember ? liveMember.avatarUrl : msg.senderAvatarUrl;
 
             // Asymmetric grouped corners for subtle optical clustering
             const bubbleRadius = isOwn
@@ -535,8 +548,8 @@ export function MessageList({
                   <div className="w-7 shrink-0">
                     {isLastInGroup && (
                       <UserAvatar
-                        name={msg.senderName}
-                        avatarUrl={msg.senderAvatarUrl}
+                        name={resolvedSenderName}
+                        avatarUrl={resolvedSenderAvatar}
                         size="xs"
                       />
                     )}
@@ -550,7 +563,7 @@ export function MessageList({
                 >
                   {showSenderName && (
                     <span className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1 ml-1">
-                      {msg.senderName}
+                      {resolvedSenderName}
                     </span>
                   )}
 

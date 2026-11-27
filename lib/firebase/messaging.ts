@@ -23,6 +23,12 @@ import { handleFirestoreError, OperationType } from './errors';
 import { computeMessageDeliveryStatus } from '@/lib/messaging/receipts';
 import { computeSidebarLastMessageStatus } from '@/lib/messaging/realtime';
 import { shouldAcceptIncomingCallOffer } from '@/lib/messaging/call-state';
+import {
+  AVATAR_DATA_URL_MAX,
+  compactAvatarUrlForMessage,
+  isSafeAvatarUrl,
+  MESSAGE_AVATAR_URL_MAX,
+} from '@/lib/messaging/avatar';
 import type {
   AttachmentItem,
   ConversationMemberItem,
@@ -48,7 +54,8 @@ export const BLUEPRINT_LIMITS = {
   USERNAME_REGEX: /^[a-z0-9_]{3,24}$/,
   DISPLAY_NAME_MAX: 60,
   BIO_MAX: 240,
-  AVATAR_URL_MAX: 500,
+  AVATAR_URL_MAX: AVATAR_DATA_URL_MAX,
+  MESSAGE_AVATAR_URL_MAX: MESSAGE_AVATAR_URL_MAX,
   GROUP_TITLE_MAX: 80,
   GROUP_DESC_MAX: 280,
   MESSAGE_BODY_MAX: 4000,
@@ -73,6 +80,11 @@ export const DEFAULT_PRIVACY: PrivacyPreferences = {
 
 function clampStr(val: string | null | undefined, max: number): string {
   return (val ?? '').trim().slice(0, max);
+}
+
+function sanitizeAvatarForWrite(val: unknown): string {
+  const trimmed = clampStr(typeof val === 'string' ? val : '', BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+  return isSafeAvatarUrl(trimmed) ? trimmed : '';
 }
 
 function toIso(ts: unknown): string {
@@ -189,7 +201,7 @@ export async function bootstrapUserProfile(firebaseUser: FirebaseUser): Promise<
     const safeEmail = clampStr(firebaseUser.email || `${uid}@kestrel.local`, 160);
     const safeDisplayName =
       clampStr(firebaseUser.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) || 'Kestrel User';
-    const safeAvatarUrl = clampStr(firebaseUser.photoURL, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+    const safeAvatarUrl = sanitizeAvatarForWrite(firebaseUser.photoURL);
     const defaultUsername = generateDefaultUsername(firebaseUser);
 
     // Ensure the Firebase Auth ID token is minted before the first Firestore RPC
@@ -417,6 +429,9 @@ export async function updateUserProfile(
   if (!BLUEPRINT_LIMITS.USERNAME_REGEX.test(username)) {
     throw new Error('Username must be 3-24 lowercase letters, numbers, or underscores.');
   }
+  if (!isSafeAvatarUrl(avatarUrl)) {
+    throw new Error('Profile photo format or size is invalid. Please choose another image.');
+  }
 
   const path = `users/${uid}`;
   try {
@@ -433,6 +448,28 @@ export async function updateUserProfile(
     await updateDoc(doc(db, 'users', uid), updatePayload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+
+  // Best-effort propagation of updated identity & profile picture to all active conversation memberships
+  try {
+    const indexSnap = await getDocs(collection(db, 'users', uid, 'conversations'));
+    if (!indexSnap.empty) {
+      const convIds = indexSnap.docs.map((d) => d.id);
+      for (let i = 0; i < convIds.length; i += 400) {
+        const chunk = convIds.slice(i, i + 400);
+        const batch = writeBatch(db);
+        for (const cid of chunk) {
+          batch.update(doc(db, 'conversations', cid, 'members', uid), {
+            displayName,
+            username,
+            avatarUrl,
+          });
+        }
+        await batch.commit().catch(() => undefined);
+      }
+    }
+  } catch {
+    // Non-blocking sync; live /users/{uid} subscriptions also update immediately
   }
 
   return {
@@ -525,6 +562,40 @@ export async function searchUsersByUsername(
     }
 
     return matches.slice(0, 20);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function listDiscoverableUsers(
+  currentUid: string,
+  contactIds: Set<string>,
+  blockedIds: Set<string>,
+  maxResults = 40
+): Promise<PublicProfile[]> {
+  const path = 'users';
+  try {
+    const q = query(
+      collection(db, 'users'),
+      where('discoverableByUsername', '==', true),
+      limit(Math.min(Math.max(maxResults + 1, 10), 80))
+    );
+    const snap = await getDocs(q);
+    const users: PublicProfile[] = [];
+    for (const d of snap.docs) {
+      if (d.id === currentUid) continue;
+      if (blockedIds.has(d.id)) continue;
+      const data = d.data() as Record<string, unknown>;
+      if (data.isSuspended === true) continue;
+      users.push(
+        mapUserDocToPublicProfile(d.id, data, {
+          isContact: contactIds.has(d.id),
+          isBlocked: false,
+        })
+      );
+      if (users.length >= maxResults) break;
+    }
+    return users;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -728,7 +799,7 @@ export async function createOrOpenDirectConversation(
     conversationId,
     displayName: clampStr(currentUser.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) || 'User',
     username: clampStr(currentUser.username, BLUEPRINT_LIMITS.USERNAME_MAX) || 'user',
-    avatarUrl: clampStr(currentUser.avatarUrl, BLUEPRINT_LIMITS.AVATAR_URL_MAX),
+    avatarUrl: sanitizeAvatarForWrite(currentUser.avatarUrl),
     role: 'member',
     joinedAt: serverTimestamp(),
   });
@@ -738,7 +809,7 @@ export async function createOrOpenDirectConversation(
     conversationId,
     displayName: clampStr(String(peerData.displayName || 'User'), BLUEPRINT_LIMITS.DISPLAY_NAME_MAX),
     username: clampStr(String(peerData.username || 'user'), BLUEPRINT_LIMITS.USERNAME_MAX),
-    avatarUrl: clampStr(String(peerData.avatarUrl || ''), BLUEPRINT_LIMITS.AVATAR_URL_MAX),
+    avatarUrl: sanitizeAvatarForWrite(peerData.avatarUrl),
     role: 'member',
     joinedAt: serverTimestamp(),
   });
@@ -778,12 +849,16 @@ export async function createOrOpenDirectConversation(
 
 export async function createGroupConversation(
   currentUser: UserProfile,
-  payload: { title: string; description: string; memberIds: string[] }
+  payload: { title: string; description: string; memberIds: string[]; avatarUrl?: string | null }
 ): Promise<string> {
   const title = clampStr(payload.title, BLUEPRINT_LIMITS.GROUP_TITLE_MAX);
   const description = clampStr(payload.description, BLUEPRINT_LIMITS.GROUP_DESC_MAX);
+  const avatarUrl = clampStr(payload.avatarUrl, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
   if (title.length < 2) {
     throw new Error('Group name must be at least 2 characters.');
+  }
+  if (!isSafeAvatarUrl(avatarUrl)) {
+    throw new Error('Group photo format or size is invalid.');
   }
 
   const uniqueOtherIds = Array.from(new Set(payload.memberIds.filter((id) => id !== currentUser.id))).slice(0, 49);
@@ -794,14 +869,35 @@ export async function createGroupConversation(
   const peerProfiles = await Promise.all(
     uniqueOtherIds.map(async (uid) => {
       try {
-        const snap = await getDoc(doc(db, 'users', uid));
-        return snap.exists() ? { uid, data: snap.data() as Record<string, unknown> } : null;
+        const [snap, myBlock, theirBlock] = await Promise.all([
+          getDoc(doc(db, 'users', uid)),
+          getDoc(doc(db, 'users', currentUser.id, 'blocks', uid)),
+          getDoc(doc(db, 'users', uid, 'blocks', currentUser.id)),
+        ]);
+        if (!snap.exists()) return { status: 'missing' as const };
+        if (myBlock.exists() || theirBlock.exists()) return { status: 'blocked' as const };
+        return {
+          status: 'ok' as const,
+          uid,
+          data: snap.data() as Record<string, unknown>,
+        };
       } catch (error) {
         handleFirestoreError(error, OperationType.GET, `users/${uid}`);
       }
     })
   );
-  const validPeers = peerProfiles.filter((p): p is { uid: string; data: Record<string, unknown> } => p !== null);
+  const validPeers = peerProfiles.filter(
+    (p): p is { status: 'ok'; uid: string; data: Record<string, unknown> } =>
+      Boolean(p && p.status === 'ok')
+  );
+  if (validPeers.length === 0) {
+    const hadBlocked = peerProfiles.some((p) => p?.status === 'blocked');
+    throw new Error(
+      hadBlocked
+        ? 'Selected participants cannot be added because a block is active.'
+        : 'Selected participants could not be found.'
+    );
+  }
 
   const conversationId = `grp_${crypto.randomUUID().replace(/-/g, '')}`;
   const batch = writeBatch(db);
@@ -811,7 +907,7 @@ export async function createGroupConversation(
     type: 'group',
     title,
     description,
-    avatarUrl: '',
+    avatarUrl,
     directPairKey: '',
     createdBy: currentUser.id,
     lastMessageId: '',
@@ -828,7 +924,7 @@ export async function createGroupConversation(
     conversationId,
     displayName: clampStr(currentUser.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) || 'User',
     username: clampStr(currentUser.username, BLUEPRINT_LIMITS.USERNAME_MAX) || 'user',
-    avatarUrl: clampStr(currentUser.avatarUrl, BLUEPRINT_LIMITS.AVATAR_URL_MAX),
+    avatarUrl: sanitizeAvatarForWrite(currentUser.avatarUrl),
     role: 'owner',
     joinedAt: serverTimestamp(),
   });
@@ -851,7 +947,7 @@ export async function createGroupConversation(
       conversationId,
       displayName: clampStr(String(peer.data.displayName || 'User'), BLUEPRINT_LIMITS.DISPLAY_NAME_MAX),
       username: clampStr(String(peer.data.username || 'user'), BLUEPRINT_LIMITS.USERNAME_MAX),
-      avatarUrl: clampStr(String(peer.data.avatarUrl || ''), BLUEPRINT_LIMITS.AVATAR_URL_MAX),
+      avatarUrl: sanitizeAvatarForWrite(peer.data.avatarUrl),
       role: 'member',
       joinedAt: serverTimestamp(),
     });
@@ -913,7 +1009,22 @@ export function subscribeUserConversations(
     for (const [cid, idx] of indexDocs.entries()) {
       const conv = convDocs.get(cid);
       if (!conv) continue;
-      const members = memberDocs.get(cid) ?? [];
+      const rawMembers = memberDocs.get(cid) ?? [];
+      const members: ConversationMemberItem[] = rawMembers.map((m) => {
+        const liveRaw = peerProfiles.get(m.userId);
+        if (!liveRaw) return m;
+        const showOnline = liveRaw.showOnline !== false;
+        const showLastSeen = liveRaw.showLastSeen !== false;
+        return {
+          ...m,
+          displayName: String(liveRaw.displayName || m.displayName),
+          username: String(liveRaw.username || m.username),
+          avatarUrl: liveRaw.avatarUrl ? String(liveRaw.avatarUrl) : null,
+          bio: String(liveRaw.bio || m.bio),
+          lastSeenAt: showLastSeen ? toOptionalIso(liveRaw.lastSeenAt) : null,
+          isOnline: m.userId === currentUid ? true : showOnline ? Boolean(liveRaw.isOnline) : false,
+        };
+      });
       const deliveredByMember = memberDeliveredMap.get(cid);
       const type = (idx.type as 'direct' | 'group') || (conv.type as 'direct' | 'group') || 'direct';
       const peerUserId = String(idx.peerUserId || '');
@@ -1042,6 +1153,40 @@ export function subscribeUserConversations(
     queueMicrotask(emitNow);
   };
 
+  const ensureUserProfileListener = (targetUid: string, checkBlock: boolean) => {
+    if (!targetUid || targetUid === currentUid) return;
+    if (!peerUnsubs.has(targetUid) && peerUnsubs.size < 120) {
+      const pPath = `users/${targetUid}`;
+      peerUnsubs.set(
+        targetUid,
+        onSnapshot(
+          doc(db, 'users', targetUid),
+          (snap) => {
+            if (snap.exists()) {
+              peerProfiles.set(
+                targetUid,
+                snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>
+              );
+              emit();
+            }
+          },
+          (error) => {
+            if (!auth.currentUser) return;
+            handleFirestoreError(error, OperationType.GET, pPath);
+          }
+        )
+      );
+    }
+    if (checkBlock && !peerBlockedMe.has(targetUid)) {
+      getDoc(doc(db, 'users', targetUid, 'blocks', currentUid))
+        .then((bSnap) => {
+          peerBlockedMe.set(targetUid, bSnap.exists());
+          emit();
+        })
+        .catch(() => undefined);
+    }
+  };
+
   const ensureConversationListeners = (cid: string, peerUserId: string) => {
     if (!convUnsubs.has(cid)) {
       const cPath = `conversations/${cid}`;
@@ -1076,14 +1221,24 @@ export function subscribeUserConversations(
             const items: ConversationMemberItem[] = snap.docs.map((d) => {
               const m = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
               deliveredMap.set(d.id, toOptionalIso(m.lastDeliveredAt));
+              if (d.id !== currentUid) {
+                ensureUserProfileListener(d.id, false);
+              }
               const peerRaw = peerProfiles.get(d.id);
               const showOnline = peerRaw ? peerRaw.showOnline !== false : true;
               const showLastSeen = peerRaw ? peerRaw.showLastSeen !== false : true;
               return {
                 userId: d.id,
-                username: String(m.username || 'user'),
-                displayName: String(m.displayName || 'User'),
-                avatarUrl: m.avatarUrl ? String(m.avatarUrl) : null,
+                username: String((peerRaw?.username ?? m.username) || 'user'),
+                displayName: String((peerRaw?.displayName ?? m.displayName) || 'User'),
+                avatarUrl:
+                  peerRaw !== undefined
+                    ? peerRaw.avatarUrl
+                      ? String(peerRaw.avatarUrl)
+                      : null
+                    : m.avatarUrl
+                      ? String(m.avatarUrl)
+                      : null,
                 bio: peerRaw ? String(peerRaw.bio || '') : '',
                 role: (m.role as MemberRole) || 'member',
                 joinedAt: toIso(m.joinedAt),
@@ -1109,30 +1264,8 @@ export function subscribeUserConversations(
       );
     }
 
-    if (peerUserId && !peerUnsubs.has(peerUserId)) {
-      const pPath = `users/${peerUserId}`;
-      peerUnsubs.set(
-        peerUserId,
-        onSnapshot(
-          doc(db, 'users', peerUserId),
-          (snap) => {
-            if (snap.exists()) {
-              peerProfiles.set(peerUserId, snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>);
-              emit();
-            }
-          },
-          (error) => {
-            if (!auth.currentUser) return;
-            handleFirestoreError(error, OperationType.GET, pPath);
-          }
-        )
-      );
-      getDoc(doc(db, 'users', peerUserId, 'blocks', currentUid))
-        .then((bSnap) => {
-          peerBlockedMe.set(peerUserId, bSnap.exists());
-          emit();
-        })
-        .catch(() => undefined);
+    if (peerUserId) {
+      ensureUserProfileListener(peerUserId, true);
     }
   };
 
@@ -1281,13 +1414,23 @@ export function subscribeConversationMessages(
           };
         });
 
+        const memberInfo = memberDocs.find((m) => m.id === senderId)?.data;
+        const resolvedSenderName = String((memberInfo?.displayName ?? d.senderName) || 'User');
+        const resolvedSenderUsername = String((memberInfo?.username ?? d.senderUsername) || 'user');
+        const resolvedSenderAvatar =
+          memberInfo && typeof memberInfo.avatarUrl === 'string' && memberInfo.avatarUrl
+            ? memberInfo.avatarUrl
+            : d.senderAvatarUrl
+              ? String(d.senderAvatarUrl)
+              : null;
+
         return {
           id: entry.id,
           conversationId,
           senderId,
-          senderName: String(d.senderName || 'User'),
-          senderUsername: String(d.senderUsername || 'user'),
-          senderAvatarUrl: d.senderAvatarUrl ? String(d.senderAvatarUrl) : null,
+          senderName: resolvedSenderName,
+          senderUsername: resolvedSenderUsername,
+          senderAvatarUrl: resolvedSenderAvatar,
           clientMessageId: String(d.clientMessageId || entry.id),
           messageType: (d.messageType as MessageType) || 'text',
           body: String(d.body || ''),
@@ -1409,7 +1552,7 @@ export async function sendMessage(
 
   const senderName = clampStr(sender.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) || 'User';
   const senderUsername = clampStr(sender.username, BLUEPRINT_LIMITS.USERNAME_MAX) || 'user';
-  const senderAvatarUrl = clampStr(sender.avatarUrl, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+  const senderAvatarUrl = compactAvatarUrlForMessage(sender.avatarUrl);
 
   const docData: Record<string, unknown> = {
     id: messageId,
@@ -1579,6 +1722,7 @@ export async function updateConversationPrefs(
     clearHistory?: boolean;
     title?: string;
     description?: string;
+    avatarUrl?: string;
   }
 ): Promise<void> {
   const batch = writeBatch(db);
@@ -1606,13 +1750,24 @@ export async function updateConversationPrefs(
     batch.update(doc(db, 'users', userId, 'conversations', conversationId), indexUpdate);
   }
 
-  if (patch.title !== undefined || patch.description !== undefined) {
+  if (
+    patch.title !== undefined ||
+    patch.description !== undefined ||
+    patch.avatarUrl !== undefined
+  ) {
     const convUpdate: Record<string, unknown> = { updatedAt: serverTimestamp() };
     if (patch.title !== undefined) {
       convUpdate.title = clampStr(patch.title, BLUEPRINT_LIMITS.GROUP_TITLE_MAX);
     }
     if (patch.description !== undefined) {
       convUpdate.description = clampStr(patch.description, BLUEPRINT_LIMITS.GROUP_DESC_MAX);
+    }
+    if (patch.avatarUrl !== undefined) {
+      const nextAvatar = clampStr(patch.avatarUrl, BLUEPRINT_LIMITS.AVATAR_URL_MAX);
+      if (!isSafeAvatarUrl(nextAvatar)) {
+        throw new Error('Group photo format or size is invalid.');
+      }
+      convUpdate.avatarUrl = nextAvatar;
     }
     batch.update(doc(db, 'conversations', conversationId), convUpdate);
   }
@@ -1632,10 +1787,21 @@ export async function manageGroupMember(
   const indexRef = doc(db, 'users', payload.targetUserId, 'conversations', conversationId);
 
   if (payload.action === 'add') {
+    const actorUid = auth.currentUser?.uid;
     let targetSnap;
     try {
       targetSnap = await getDoc(doc(db, 'users', payload.targetUserId));
+      if (actorUid && actorUid !== payload.targetUserId) {
+        const [myBlock, theirBlock] = await Promise.all([
+          getDoc(doc(db, 'users', actorUid, 'blocks', payload.targetUserId)),
+          getDoc(doc(db, 'users', payload.targetUserId, 'blocks', actorUid)),
+        ]);
+        if (myBlock.exists() || theirBlock.exists()) {
+          throw new Error('Cannot add this user while a block is active.');
+        }
+      }
     } catch (error) {
+      if (error instanceof Error && error.message.includes('block is active')) throw error;
       handleFirestoreError(error, OperationType.GET, `users/${payload.targetUserId}`);
     }
     if (!targetSnap.exists()) throw new Error('User not found.');
@@ -1647,7 +1813,7 @@ export async function manageGroupMember(
       conversationId,
       displayName: clampStr(String(targetData.displayName || 'User'), BLUEPRINT_LIMITS.DISPLAY_NAME_MAX),
       username: clampStr(String(targetData.username || 'user'), BLUEPRINT_LIMITS.USERNAME_MAX),
-      avatarUrl: clampStr(String(targetData.avatarUrl || ''), BLUEPRINT_LIMITS.AVATAR_URL_MAX),
+      avatarUrl: sanitizeAvatarForWrite(targetData.avatarUrl),
       role: 'member',
       joinedAt: serverTimestamp(),
     });
@@ -1780,7 +1946,7 @@ export async function sendCallSignal(
       conversationId,
       fromUserId: caller.id,
       fromDisplayName: clampStr(caller.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) || 'Caller',
-      fromAvatarUrl: clampStr(caller.avatarUrl, BLUEPRINT_LIMITS.AVATAR_URL_MAX),
+      fromAvatarUrl: compactAvatarUrlForMessage(caller.avatarUrl),
       targetUserId,
       kind,
       callKind,

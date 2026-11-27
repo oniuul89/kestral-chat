@@ -2,16 +2,17 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Camera, Loader2 } from 'lucide-react';
+import { Camera, Loader2, Trash2 } from 'lucide-react';
 import { AuthShell } from '@/components/auth/AuthShell';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { useFirebaseAuth } from '@/components/providers/FirebaseProvider';
 import { normalizeUsernameInput, updateUserProfile } from '@/lib/firebase/messaging';
+import { processAvatarImageFile } from '@/lib/messaging/avatar';
 import type { UserProfile } from '@/types/messaging';
 
 export default function OnboardingPage() {
   const router = useRouter();
-  const { authReady, bootstrapping, firebaseUser, profile, setProfile, getIdToken } =
+  const { authReady, bootstrapping, firebaseUser, profile, setProfile } =
     useFirebaseAuth();
 
   useEffect(() => {
@@ -50,7 +51,6 @@ export default function OnboardingPage() {
     <OnboardingForm
       key={profile.id}
       profile={profile}
-      getIdToken={getIdToken}
       onCompleted={(updated) => {
         setProfile(updated);
         router.replace('/');
@@ -61,11 +61,9 @@ export default function OnboardingPage() {
 
 function OnboardingForm({
   profile,
-  getIdToken,
   onCompleted,
 }: {
   profile: UserProfile;
-  getIdToken: () => Promise<string | null>;
   onCompleted: (updated: UserProfile) => void;
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -80,35 +78,15 @@ function OnboardingForm({
 
   const handleAvatarChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setUploadingAvatar(true);
     setError(null);
     try {
-      const token = await getIdToken();
-      if (!token) {
-        setError('Authentication session expired. Please sign in again.');
-        return;
-      }
-      const fd = new FormData();
-      fd.append('file', file);
-      const res = await fetch('/api/profile/avatar', {
-        method: 'POST',
-        headers: { 'X-Firebase-Auth': token },
-        body: fd,
-      });
-      let json: { avatarUrl?: string; error?: string } = {};
-      try {
-        json = (await res.json()) as { avatarUrl?: string; error?: string };
-      } catch {
-        // Non-JSON response
-      }
-      if (!res.ok || !json.avatarUrl) {
-        setError(json.error || `Could not upload avatar (${res.status})`);
-        return;
-      }
-      setAvatarUrl(json.avatarUrl);
-    } catch {
-      setError('Network error uploading avatar.');
+      const dataUrl = await processAvatarImageFile(file);
+      setAvatarUrl(dataUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not process image.');
     } finally {
       setUploadingAvatar(false);
     }
@@ -149,8 +127,23 @@ function OnboardingForm({
         )}
 
         <div className="flex items-center gap-4">
-          <UserAvatar name={displayName || 'User'} avatarUrl={avatarUrl} size="xl" />
-          <div>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploadingAvatar}
+            aria-label="Upload profile photo"
+            className="relative group rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+          >
+            <UserAvatar name={displayName || 'User'} avatarUrl={avatarUrl} size="xl" />
+            <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--accent-primary)] text-white flex items-center justify-center ring-2 ring-[var(--bg-elevated)] shadow-xs">
+              {uploadingAvatar ? (
+                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+              ) : (
+                <Camera className="w-3 h-3" aria-hidden="true" />
+              )}
+            </span>
+          </button>
+          <div className="space-y-1.5">
             <input
               ref={fileInputRef}
               type="file"
@@ -158,20 +151,39 @@ function OnboardingForm({
               onChange={handleAvatarChange}
               className="hidden"
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={uploadingAvatar}
-              className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
-            >
-              {uploadingAvatar ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploadingAvatar}
+                className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+              >
+                {uploadingAvatar ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {uploadingAvatar
+                    ? 'Processing…'
+                    : avatarUrl
+                      ? 'Change Photo'
+                      : 'Add Photo'}
+                </span>
+              </button>
+              {avatarUrl && (
+                <button
+                  type="button"
+                  onClick={() => setAvatarUrl(null)}
+                  disabled={uploadingAvatar}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-2.5 py-2 text-xs font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Remove</span>
+                </button>
               )}
-              <span>{uploadingAvatar ? 'Uploading...' : 'Upload Photo'}</span>
-            </button>
-            <p className="mt-1 text-[11px] text-[var(--text-muted)]">PNG, JPG, or WebP up to 4 MB.</p>
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)]">PNG, JPG, WebP, or GIF up to 8 MB.</p>
           </div>
         </div>
 

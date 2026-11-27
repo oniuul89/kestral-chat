@@ -23,7 +23,7 @@
         },
         "avatarUrl": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 65000
         },
         "bio": {
           "type": "string",
@@ -246,7 +246,7 @@
         },
         "avatarUrl": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 65000
         },
         "directPairKey": {
           "type": "string",
@@ -334,7 +334,7 @@
         },
         "avatarUrl": {
           "type": "string",
-          "maxLength": 500
+          "maxLength": 65000
         },
         "role": {
           "type": "string",
