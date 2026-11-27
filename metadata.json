@@ -1,0 +1,11 @@
+{
+  "name": "Remix Build It",
+  "description": "A collaborative platform for managing construction projects and tracking building progress in real-time.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

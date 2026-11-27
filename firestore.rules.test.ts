@@ -1,0 +1,60 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
+const draftPath = path.resolve(process.cwd(), 'DRAFT_firestore.rules');
+const activeRulesPath = fs.existsSync(rulesPath) ? rulesPath : draftPath;
+const rulesSource = fs.readFileSync(activeRulesPath, 'utf8');
+
+test('firestore.rules includes rules_version 2 and default-deny catch-all', () => {
+  assert.match(rulesSource, /rules_version\s*=\s*'2';/);
+  assert.match(rulesSource, /match\s+\/\{document=\*\*\}\s*\{\s*allow\s+read,\s*write:\s*if\s+false;\s*\}/);
+});
+
+test('firestore.rules enforces verified user, ID regex, and PII isolation', () => {
+  assert.match(rulesSource, /request\.auth\.token\.email_verified\s*==\s*true/);
+  assert.match(rulesSource, /id\.matches\('\^\[a-zA-Z0-9_\\\\-\]\+\$'\)/);
+  assert.match(rulesSource, /match\s+\/private\/\{docId\}/);
+  assert.match(rulesSource, /isOwner\(userId\)/);
+});
+
+test('firestore.rules protects conversations with Master Gate, existsAfter atomicity, and action-based updates', () => {
+  assert.match(rulesSource, /function\s+isConversationMember\(conversationId\)/);
+  assert.match(rulesSource, /existsAfter\(/);
+  assert.match(rulesSource, /affectedKeys\(\)\.hasOnly\(/);
+  assert.match(rulesSource, /request\.time/);
+});
+
+test('firestore.rules restricts message body length to 4000 and attachments size to <= 5 matching blueprint', () => {
+  const blueprint = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'firebase-blueprint.json'), 'utf8')
+  ) as {
+    entities: {
+      Message: { properties: { body: { maxLength: number } } };
+      UserPublicProfile: { properties: { username: { pattern: string; maxLength: number } } };
+    };
+  };
+  assert.equal(blueprint.entities.Message.properties.body.maxLength, 4000);
+  assert.ok(rulesSource.includes('4000'));
+  assert.ok(rulesSource.includes('attachments.size() <= 5'));
+  assert.ok(rulesSource.includes(blueprint.entities.UserPublicProfile.properties.username.pattern));
+});
+
+test('firestore.rules restricts Admin RBAC exclusively to verified oniuulhasanoni@gmail.com and protects moderation paths', () => {
+  assert.match(rulesSource, /function\s+isBootstrappedAdmin\(\)[\s\S]*?oniuulhasanoni@gmail\.com/);
+  assert.match(rulesSource, /!\('isSuspended'\s+in\s+incoming\(\)\)/);
+  assert.match(rulesSource, /match\s+\/adminConfig\/\{docId\}/);
+  assert.match(rulesSource, /match\s+\/admins\/\{adminId\}/);
+  assert.match(rulesSource, /match\s+\/reports\/\{reportId\}/);
+});
+
+test('firestore.rules protects conversation attachments and restricts calls to audio-only', () => {
+  assert.match(rulesSource, /match\s+\/attachments\/\{attachmentId\}/);
+  assert.match(rulesSource, /match\s+\/chunks\/\{chunkIndex\}/);
+  assert.match(rulesSource, /isValidConversationAttachment/);
+  assert.match(rulesSource, /data\.callKind\s*==\s*'audio'/);
+});
+
+

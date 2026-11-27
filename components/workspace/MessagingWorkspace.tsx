@@ -1,0 +1,1317 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { AnimatePresence } from 'motion/react';
+import { Megaphone, MessageSquare, Users, X } from 'lucide-react';
+import { NavigationRail, type WorkspaceNavTab } from './NavigationRail';
+import { ConversationSidebar } from './ConversationSidebar';
+import { ChatHeader } from './ChatHeader';
+import { MessageList } from './MessageList';
+import { MessageComposer } from './MessageComposer';
+import { InfoDrawer } from './InfoDrawer';
+import { ContactsView } from './ContactsView';
+import { SettingsView } from './SettingsView';
+import { AdminPanelView } from './AdminPanelView';
+import {
+  ForwardModal,
+  ImageLightboxModal,
+  MessageInfoModal,
+  NewDirectModal,
+  NewGroupModal,
+  ReportModal,
+} from './Modals';
+import { CallOverlay, type ActiveCallSession } from './CallOverlay';
+import { OfflineIndicator } from '@/components/pwa/OfflineIndicator';
+import { useToast } from '@/components/providers/ToastProvider';
+import { useTheme } from '@/components/providers/ThemeProvider';
+import { useFirebaseAuth } from '@/components/providers/FirebaseProvider';
+import { KestrelLogo } from '@/components/brand/KestrelLogo';
+import {
+  DEFAULT_PLATFORM_CONFIG,
+  subscribePlatformConfig,
+} from '@/lib/firebase/admin';
+import type { AdminPlatformConfig } from '@/lib/admin/analytics';
+import {
+  createGroupConversation,
+  createOrOpenDirectConversation,
+  editMessage,
+  manageGroupMember,
+  markConversationDelivered,
+  markConversationRead,
+  sendCallSignal,
+  sendMessage,
+  setTypingIndicator,
+  softDeleteMessage,
+  submitAbuseReport,
+  subscribeBlocks,
+  subscribeCallSignals,
+  subscribeContacts,
+  subscribeConversationMessages,
+  subscribeTypingIndicators,
+  subscribeUserConversations,
+  toggleBlock,
+  toggleContact,
+  toggleMessageReaction,
+  updateConversationPrefs,
+} from '@/lib/firebase/messaging';
+import { copyFirestoreAttachmentToConversation } from '@/lib/firebase/attachments';
+import {
+  buildTabAlertTitle,
+  closeDesktopNotificationsByTag,
+  DEFAULT_APP_TITLE,
+  formatMessageNotificationBody,
+  installAudioUnlockListeners,
+  playMessageAlertSound,
+  shouldShowBackgroundNotification,
+  showDesktopNotification,
+} from '@/lib/messaging/alerts';
+import {
+  buildStableConversationIdsKey,
+  getLatestIncomingMessageId,
+  mergeMessagesWithOptimistic,
+  reconcileActiveGroupId,
+  resolveVisibleConversation,
+  shouldMarkConversationRead,
+  type QueuedCallSignal,
+} from '@/lib/messaging/realtime';
+import type {
+  AttachmentItem,
+  ConversationSummary,
+  MessageItem,
+  MessageType,
+  UserProfile,
+  UserSettings,
+} from '@/types/messaging';
+
+interface MessagingWorkspaceProps {
+  initialUser: UserProfile;
+  initialSettings: UserSettings;
+  initialTab?: string;
+}
+
+const DEFAULT_MSG_LIMIT = 40;
+
+export function MessagingWorkspace({
+  initialUser,
+  initialSettings,
+  initialTab,
+}: MessagingWorkspaceProps) {
+  const router = useRouter();
+  const { pushToast } = useToast();
+  const { setTheme } = useTheme();
+  const {
+    signOut,
+    signingOut,
+    isAdmin,
+    setProfile: setCtxProfile,
+    setSettings: setCtxSettings,
+  } = useFirebaseAuth();
+
+  const [user, setUser] = useState<UserProfile>(initialUser);
+  const [settings, setSettings] = useState<UserSettings>(initialSettings);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [clearedBeforeByConv, setClearedBeforeByConv] = useState<Record<string, string | null>>({});
+  const validTabs: WorkspaceNavTab[] = ['chats', 'contacts', 'groups', 'settings', 'admin'];
+  const [navTab, setNavTab] = useState<WorkspaceNavTab>(
+    initialTab && validTabs.includes(initialTab as WorkspaceNavTab)
+      ? (initialTab as WorkspaceNavTab)
+      : 'chats'
+  );
+  const [activeInboxConvId, setActiveInboxConvId] = useState<string | null>(null);
+  const [activeGroupConvId, setActiveGroupConvId] = useState<string | null>(null);
+  const [mobileChatOpen, setMobileChatOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+
+  const [platformConfig, setPlatformConfig] = useState<AdminPlatformConfig>(
+    DEFAULT_PLATFORM_CONFIG
+  );
+  const [dismissedBannerText, setDismissedBannerText] = useState<string | null>(null);
+
+  const [messagesByConv, setMessagesByConv] = useState<Record<string, MessageItem[]>>({});
+  const [optimisticMessagesByConv, setOptimisticMessagesByConv] = useState<
+    Record<string, MessageItem[]>
+  >({});
+  const [failedMessagesByConv, setFailedMessagesByConv] = useState<Record<string, MessageItem[]>>({});
+  const [hasMoreByConv, setHasMoreByConv] = useState<Record<string, boolean>>({});
+  const [limitByConv, setLimitByConv] = useState<Record<string, number>>({});
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [inChatSearch, setInChatSearch] = useState('');
+
+  const [replyTo, setReplyTo] = useState<MessageItem | null>(null);
+  const [editingMessage, setEditingMessage] = useState<MessageItem | null>(null);
+  const [forwardTarget, setForwardTarget] = useState<MessageItem | null>(null);
+  const [infoMessage, setInfoMessage] = useState<MessageItem | null>(null);
+  const [lightboxAtt, setLightboxAtt] = useState<AttachmentItem | null>(null);
+  const [reportUserId, setReportUserId] = useState<string | null>(null);
+
+  const [newDirectOpen, setNewDirectOpen] = useState(false);
+  const [newGroupOpen, setNewGroupOpen] = useState(false);
+
+  const [typingUsersByConv, setTypingUsersByConv] = useState<Record<string, string[]>>({});
+  const [connectionStatus, setConnectionStatus] = useState<
+    'connected' | 'connecting' | 'disconnected'
+  >('connecting');
+
+  const contactIdsRef = useRef<Set<string>>(new Set());
+  const blockedIdsRef = useRef<Set<string>>(new Set());
+  const activeConvRef = useRef<string | null>(null);
+  const settingsRef = useRef<UserSettings>(settings);
+  const messagesByConvRef = useRef<Record<string, MessageItem[]>>(messagesByConv);
+  const lastSeenMsgIdByConvRef = useRef<Map<string, string>>(new Map());
+  const lastMarkedReadMsgIdByConvRef = useRef<Map<string, string>>(new Map());
+  const lastMarkedDeliveredMsgIdByConvRef = useRef<Map<string, string>>(new Map());
+  const callSignalUnsubsRef = useRef<Map<string, () => void>>(new Map());
+  const initialConvSyncDoneRef = useRef(false);
+
+  // WebRTC call state (FIFO signal queue so batched ICE candidates are never dropped)
+  const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [incomingCallSignals, setIncomingCallSignals] = useState<QueuedCallSignal[]>([]);
+  const [callOverlayStatus, setCallOverlayStatus] = useState<ActiveCallSession['status'] | null>(
+    null
+  );
+
+  // Background-tab alert tracking
+  const [backgroundUnreadCount, setBackgroundUnreadCount] = useState(0);
+  const [latestBgSender, setLatestBgSender] = useState<string | null>(null);
+  const activeCallNotifCloseRef = useRef<(() => void) | null>(null);
+
+  const effectiveTab: WorkspaceNavTab = navTab === 'admin' && !isAdmin ? 'chats' : navTab;
+
+  const activeConversation = useMemo(
+    () =>
+      resolveVisibleConversation({
+        conversations,
+        navTab: effectiveTab,
+        activeInboxId: activeInboxConvId,
+        activeGroupId: activeGroupConvId,
+      }),
+    [conversations, effectiveTab, activeInboxConvId, activeGroupConvId]
+  );
+
+  const activeConvId = activeConversation?.id ?? null;
+
+  useEffect(() => {
+    activeConvRef.current = activeConvId;
+  }, [activeConvId]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    messagesByConvRef.current = messagesByConv;
+  }, [messagesByConv]);
+
+  useEffect(() => {
+    setTheme(initialSettings.theme);
+  }, [initialSettings.theme, setTheme]);
+
+  // Network online/offline indicator for Firestore sync status
+  useEffect(() => {
+    const handleOnline = () => setConnectionStatus('connected');
+    const handleOffline = () => setConnectionStatus('disconnected');
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  // Unlock ringtone & notification sound on first user gesture so audio plays in background tabs
+  useEffect(() => {
+    return installAudioUnlockListeners();
+  }, []);
+
+  // Reset background unread badge whenever user returns to Kestrel
+  useEffect(() => {
+    const resetBackgroundAlerts = () => {
+      if (document.visibilityState === 'visible') {
+        setBackgroundUnreadCount(0);
+        setLatestBgSender(null);
+      }
+    };
+    resetBackgroundAlerts();
+    window.addEventListener('focus', resetBackgroundAlerts);
+    document.addEventListener('visibilitychange', resetBackgroundAlerts);
+    return () => {
+      window.removeEventListener('focus', resetBackgroundAlerts);
+      document.removeEventListener('visibilitychange', resetBackgroundAlerts);
+    };
+  }, []);
+
+  // Focus exact conversation when user clicks an OS desktop notification via Service Worker
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: string;
+        conversationId?: string | null;
+        kind?: string;
+      } | null;
+      if (!data || data.type !== 'KESTREL_NOTIFICATION_CLICK') return;
+      setNavTab('chats');
+      if (data.conversationId) {
+        setActiveInboxConvId(data.conversationId);
+        setMobileChatOpen(true);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, []);
+
+  // Dynamic tab title: flashes during incoming call and shows unread count in background tabs
+  const isIncomingCallRinging =
+    activeCall?.direction === 'incoming' &&
+    (callOverlayStatus ?? activeCall.status) === 'ringing';
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (isIncomingCallRinging && activeCall) {
+      let flashOn = true;
+      document.title = buildTabAlertTitle({
+        incomingCallName: activeCall.peerName,
+        flashOn: true,
+      });
+      const interval = setInterval(() => {
+        flashOn = !flashOn;
+        document.title = buildTabAlertTitle({
+          incomingCallName: activeCall.peerName,
+          flashOn,
+        });
+      }, 950);
+      return () => {
+        clearInterval(interval);
+        document.title = DEFAULT_APP_TITLE;
+      };
+    }
+
+    document.title = buildTabAlertTitle({
+      backgroundUnreadCount,
+      latestSenderName: latestBgSender,
+    });
+    return () => {
+      document.title = DEFAULT_APP_TITLE;
+    };
+  }, [activeCall, backgroundUnreadCount, isIncomingCallRinging, latestBgSender]);
+
+  // Show urgent OS desktop notification when an incoming call arrives while working in another tab
+  useEffect(() => {
+    if (!isIncomingCallRinging || !activeCall) {
+      if (activeCallNotifCloseRef.current) {
+        activeCallNotifCloseRef.current();
+        activeCallNotifCloseRef.current = null;
+      }
+      return;
+    }
+
+    const isAwayFromTab =
+      typeof document !== 'undefined' &&
+      (document.visibilityState !== 'visible' || !document.hasFocus());
+
+    const s = settingsRef.current;
+    if (
+      isAwayFromTab &&
+      s.notificationPreferences.browser &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'granted'
+    ) {
+      const closeNotif = showDesktopNotification({
+        title: `Incoming audio call — ${activeCall.peerName}`,
+        body: 'Click to return to Kestrel and answer the call',
+        tag: `kestrel-call-${activeCall.callId}`,
+        requireInteraction: true,
+        renotify: true,
+        silent: false,
+        conversationId: activeCall.conversationId,
+        kind: 'call',
+        onFocus: () => {
+          setNavTab('chats');
+          setActiveInboxConvId(activeCall.conversationId);
+          setMobileChatOpen(true);
+        },
+      });
+      activeCallNotifCloseRef.current = closeNotif;
+    }
+
+    const callIdToClear = activeCall.callId;
+    return () => {
+      if (activeCallNotifCloseRef.current) {
+        activeCallNotifCloseRef.current();
+        activeCallNotifCloseRef.current = null;
+      }
+      void closeDesktopNotificationsByTag(`kestrel-call-${callIdToClear}`);
+    };
+  }, [activeCall, isIncomingCallRinging]);
+
+  // Subscribe to real-time platform config
+  useEffect(() => {
+    return subscribePlatformConfig((cfg) => {
+      setPlatformConfig(cfg);
+    });
+  }, []);
+
+  // Subscribe to contacts, blocks, and conversations in Firestore
+  useEffect(() => {
+    const unsubContacts = subscribeContacts(user.id, (list) => {
+      contactIdsRef.current = new Set(list.map((c) => c.id));
+    });
+    const unsubBlocks = subscribeBlocks(user.id, (list) => {
+      blockedIdsRef.current = new Set(list.map((b) => b.id));
+    });
+    const unsubConvs = subscribeUserConversations(
+      user.id,
+      contactIdsRef,
+      blockedIdsRef,
+      ({ conversations: nextConvs, clearedBeforeByConv: nextCleared }) => {
+        setConnectionStatus(navigator.onLine ? 'connected' : 'disconnected');
+        setConversations(nextConvs);
+        setClearedBeforeByConv(nextCleared);
+
+        setActiveInboxConvId((curr) => {
+          if (curr && nextConvs.some((c) => c.id === curr)) return curr;
+          return nextConvs[0]?.id ?? null;
+        });
+        setActiveGroupConvId((curr) => reconcileActiveGroupId(nextConvs, curr));
+
+        // Notify and mark delivered when new messages arrive in background chats
+        for (const c of nextConvs) {
+          const lm = c.lastMessage;
+          if (!lm) continue;
+          const prevLastId = lastSeenMsgIdByConvRef.current.get(c.id);
+          lastSeenMsgIdByConvRef.current.set(c.id, lm.id);
+
+          if (!initialConvSyncDoneRef.current) {
+            if (
+              lm.senderId !== user.id &&
+              lastMarkedDeliveredMsgIdByConvRef.current.get(c.id) !== lm.id
+            ) {
+              lastMarkedDeliveredMsgIdByConvRef.current.set(c.id, lm.id);
+              void markConversationDelivered(c.id, user.id);
+            }
+            continue;
+          }
+
+          if (prevLastId !== lm.id && lm.senderId !== user.id) {
+            if (lastMarkedDeliveredMsgIdByConvRef.current.get(c.id) !== lm.id) {
+              lastMarkedDeliveredMsgIdByConvRef.current.set(c.id, lm.id);
+              void markConversationDelivered(c.id, user.id);
+            }
+            const isTabVisible =
+              typeof document === 'undefined' || document.visibilityState === 'visible';
+            const isWindowFocused =
+              typeof document === 'undefined' || document.hasFocus();
+            const isAwayFromTab = !isTabVisible || !isWindowFocused;
+            const isActiveChat = activeConvRef.current === c.id;
+
+            if (
+              shouldShowBackgroundNotification({
+                isTabVisible,
+                isWindowFocused,
+                isActiveConversation: isActiveChat,
+                isMuted: c.isMuted,
+              })
+            ) {
+              const s = settingsRef.current;
+              const notifTitle =
+                c.type === 'group' ? `${lm.senderName} in ${c.title}` : lm.senderName;
+              const notifBody = formatMessageNotificationBody({
+                messageType: lm.messageType,
+                body: lm.body,
+                showPreview: s.notificationPreferences.preview,
+              });
+
+              if (s.notificationPreferences.sound) {
+                playMessageAlertSound();
+              }
+
+              if (s.notificationPreferences.inApp) {
+                pushToast({
+                  title: notifTitle,
+                  description: notifBody,
+                  tone: 'info',
+                });
+              }
+
+              if (isAwayFromTab) {
+                setBackgroundUnreadCount((n) => n + 1);
+                setLatestBgSender(lm.senderName);
+              }
+
+              if (
+                isAwayFromTab &&
+                s.notificationPreferences.browser &&
+                typeof Notification !== 'undefined' &&
+                Notification.permission === 'granted'
+              ) {
+                showDesktopNotification({
+                  title: notifTitle,
+                  body: notifBody,
+                  tag: `kestrel-msg-${c.id}`,
+                  renotify: true,
+                  conversationId: c.id,
+                  kind: 'message',
+                  onFocus: () => {
+                    setNavTab('chats');
+                    setActiveInboxConvId(c.id);
+                    setMobileChatOpen(true);
+                  },
+                });
+              }
+            }
+          }
+        }
+        initialConvSyncDoneRef.current = true;
+      }
+    );
+
+    return () => {
+      unsubContacts();
+      unsubBlocks();
+      unsubConvs();
+    };
+  }, [user.id, pushToast]);
+
+  const activeClearedBefore = activeConvId ? clearedBeforeByConv[activeConvId] ?? null : null;
+  const activeLimit = activeConvId ? limitByConv[activeConvId] ?? DEFAULT_MSG_LIMIT : DEFAULT_MSG_LIMIT;
+
+  // Subscribe to messages, reactions, receipts, and typing for active conversation
+  useEffect(() => {
+    if (!activeConvId) return;
+
+    const unsubMsgs = subscribeConversationMessages(
+      activeConvId,
+      user.id,
+      activeClearedBefore,
+      activeLimit,
+      (msgs, hasMore) => {
+        setMessagesByConv((prev) => ({ ...prev, [activeConvId]: msgs }));
+        setHasMoreByConv((prev) => ({ ...prev, [activeConvId]: hasMore }));
+
+        // Guarded read receipt: ONLY write once per newly received incoming message ID
+        const latestIncomingId = getLatestIncomingMessageId(msgs, user.id);
+        const isVisible =
+          typeof document === 'undefined' || document.visibilityState === 'visible';
+        if (
+          shouldMarkConversationRead({
+            latestIncomingMsgId: latestIncomingId,
+            lastMarkedMsgId: lastMarkedReadMsgIdByConvRef.current.get(activeConvId),
+            isDocumentVisible: isVisible,
+          }) &&
+          latestIncomingId
+        ) {
+          lastMarkedReadMsgIdByConvRef.current.set(activeConvId, latestIncomingId);
+          void markConversationRead(activeConvId, user.id);
+        }
+      }
+    );
+
+    const unsubTyping = subscribeTypingIndicators(activeConvId, user.id, (names) => {
+      setTypingUsersByConv((prev) => ({ ...prev, [activeConvId]: names }));
+    });
+
+    const handleReturnVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      const currentMsgs = messagesByConvRef.current[activeConvId] ?? [];
+      const latestIncomingId = getLatestIncomingMessageId(currentMsgs, user.id);
+      if (
+        shouldMarkConversationRead({
+          latestIncomingMsgId: latestIncomingId,
+          lastMarkedMsgId: lastMarkedReadMsgIdByConvRef.current.get(activeConvId),
+          isDocumentVisible: true,
+        }) &&
+        latestIncomingId
+      ) {
+        lastMarkedReadMsgIdByConvRef.current.set(activeConvId, latestIncomingId);
+        void markConversationRead(activeConvId, user.id);
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleReturnVisible);
+
+    return () => {
+      unsubMsgs();
+      unsubTyping();
+      document.removeEventListener('visibilitychange', handleReturnVisible);
+    };
+  }, [activeConvId, activeClearedBefore, activeLimit, user.id]);
+
+  // Incrementally maintain persistent WebRTC call listeners across ALL user conversations
+  // (sorted key ensures sidebar reordering NEVER tears down call listeners)
+  const stableConversationIdsKey = useMemo(
+    () => buildStableConversationIdsKey(conversations.map((c) => c.id)),
+    [conversations]
+  );
+
+  useEffect(() => {
+    const activeIds = new Set(stableConversationIdsKey.split(',').filter(Boolean));
+    const unsubsMap = callSignalUnsubsRef.current;
+
+    // Remove listeners only for conversations the user is no longer in
+    for (const [cid, unsub] of Array.from(unsubsMap.entries())) {
+      if (!activeIds.has(cid)) {
+        unsub();
+        unsubsMap.delete(cid);
+      }
+    }
+
+    // Attach listeners only for newly discovered conversations
+    for (const cid of activeIds) {
+      if (unsubsMap.has(cid)) continue;
+      const unsub = subscribeCallSignals(
+        cid,
+        user.id,
+        ({ id, conversationId, fromUserId, fromDisplayName, fromAvatarUrl, signal }) => {
+          if (signal.kind === 'offer' && signal.sdp) {
+            const incomingCallId =
+              typeof signal.callId === 'string' && signal.callId ? signal.callId : id;
+            setActiveCall((curr) => {
+              // Ignore duplicate offer for an already active call
+              if (curr && curr.callId === incomingCallId) return curr;
+              return {
+                callId: incomingCallId,
+                conversationId,
+                peerUserId: fromUserId,
+                peerName: fromDisplayName,
+                peerAvatarUrl: fromAvatarUrl,
+                callKind: 'audio',
+                direction: 'incoming',
+                status: 'ringing',
+                offer: signal.sdp as RTCSessionDescriptionInit,
+              };
+            });
+          } else {
+            setIncomingCallSignals((prev) => [
+              ...prev.slice(-63),
+              {
+                id,
+                conversationId,
+                fromUserId,
+                fromDisplayName,
+                fromAvatarUrl,
+                signal,
+                receivedAt: Date.now(),
+              },
+            ]);
+          }
+        }
+      );
+      unsubsMap.set(cid, unsub);
+    }
+  }, [stableConversationIdsKey, user.id]);
+
+  // Tear down all call listeners on unmount or user change
+  useEffect(() => {
+    const unsubsMap = callSignalUnsubsRef.current;
+    return () => {
+      for (const unsub of unsubsMap.values()) unsub();
+      unsubsMap.clear();
+    };
+  }, [user.id]);
+
+  const handleConsumeCallSignals = useCallback((consumedIds: string[]) => {
+    if (consumedIds.length === 0) return;
+    const idSet = new Set(consumedIds);
+    setIncomingCallSignals((prev) => prev.filter((item) => !idSet.has(item.id)));
+  }, []);
+
+  const activeMessages = useMemo(() => {
+    if (!activeConvId) return [];
+    const base = messagesByConv[activeConvId] ?? [];
+    const optimistic = optimisticMessagesByConv[activeConvId] ?? [];
+    const failed = failedMessagesByConv[activeConvId] ?? [];
+    const combined = mergeMessagesWithOptimistic(base, optimistic, failed);
+    if (!inChatSearch.trim()) return combined;
+    const q = inChatSearch.trim().toLowerCase();
+    return combined.filter(
+      (m) =>
+        m.body.toLowerCase().includes(q) ||
+        m.attachments.some((a) => a.fileName.toLowerCase().includes(q))
+    );
+  }, [messagesByConv, optimisticMessagesByConv, failedMessagesByConv, activeConvId, inChatSearch]);
+
+  const totalUnread = useMemo(
+    () => conversations.reduce((sum, c) => sum + c.unreadCount, 0),
+    [conversations]
+  );
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title =
+        totalUnread > 0 ? `(${totalUnread}) Kestrel — Real-Time Messaging` : 'Kestrel — Real-Time Messaging';
+    }
+  }, [totalUnread]);
+
+  const handleSelectConversation = (id: string) => {
+    setReplyTo(null);
+    setEditingMessage(null);
+    if (effectiveTab === 'groups') {
+      setActiveGroupConvId(id);
+    } else {
+      setActiveInboxConvId(id);
+    }
+    setInChatSearch('');
+    setMobileChatOpen(true);
+    const conv = conversations.find((c) => c.id === id);
+    if (conv && (conv.unreadCount > 0 || conv.markedUnread)) {
+      if (conv.lastMessage && conv.lastMessage.senderId !== user.id) {
+        lastMarkedReadMsgIdByConvRef.current.set(id, conv.lastMessage.id);
+      }
+      void markConversationRead(id, user.id);
+    }
+  };
+
+  const handleSendMessage = async (payload: {
+    body: string;
+    messageType: MessageType;
+    replyToId: string | null;
+    attachments: AttachmentItem[];
+    existingClientMessageId?: string;
+  }) => {
+    if (!activeConvId) return;
+    const convId = activeConvId;
+    const clientMessageId =
+      payload.existingClientMessageId ||
+      (typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`);
+
+    const currentReply = replyTo;
+    setReplyTo(null);
+    setFailedMessagesByConv((prev) => ({
+      ...prev,
+      [convId]: (prev[convId] ?? []).filter((m) => m.clientMessageId !== clientMessageId),
+    }));
+
+    const optimisticMsg: MessageItem = {
+      id: `opt-${clientMessageId}`,
+      conversationId: convId,
+      senderId: user.id,
+      senderName: user.displayName,
+      senderUsername: user.username,
+      senderAvatarUrl: user.avatarUrl,
+      clientMessageId,
+      messageType: payload.messageType,
+      body: payload.body,
+      replyToId: payload.replyToId,
+      replyTo: currentReply
+        ? {
+            id: currentReply.id,
+            senderId: currentReply.senderId,
+            senderName: currentReply.senderName,
+            body: currentReply.body,
+            messageType: currentReply.messageType,
+            deletedAt: currentReply.deletedAt,
+          }
+        : null,
+      forwardedFromId: null,
+      attachments: payload.attachments,
+      reactions: [],
+      receipts: [],
+      status: 'sending',
+      createdAt: new Date().toISOString(),
+      editedAt: null,
+      deletedAt: null,
+    };
+
+    setOptimisticMessagesByConv((prev) => ({
+      ...prev,
+      [convId]: [...(prev[convId] ?? []), optimisticMsg],
+    }));
+
+    try {
+      await sendMessage(convId, user, {
+        clientMessageId,
+        messageType: payload.messageType,
+        body: payload.body,
+        replyTo: currentReply,
+        attachments: payload.attachments,
+      });
+      setOptimisticMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: (prev[convId] ?? []).filter((m) => m.clientMessageId !== clientMessageId),
+      }));
+    } catch (err) {
+      setOptimisticMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: (prev[convId] ?? []).filter((m) => m.clientMessageId !== clientMessageId),
+      }));
+      const failedMsg: MessageItem = {
+        ...optimisticMsg,
+        id: `failed-${clientMessageId}`,
+        status: 'failed',
+      };
+      setFailedMessagesByConv((prev) => ({
+        ...prev,
+        [convId]: [...(prev[convId] ?? []), failedMsg],
+      }));
+      pushToast({
+        title: 'Message delivery failed',
+        description: err instanceof Error ? err.message : 'Check your connection and retry.',
+        tone: 'error',
+      });
+    }
+  };
+
+  const handleSaveEdit = async (messageId: string, nextBody: string) => {
+    if (!activeConvId) return;
+    try {
+      await editMessage(activeConvId, messageId, nextBody);
+    } catch {
+      pushToast({ title: 'Could not edit message', tone: 'error' });
+    }
+  };
+
+  const handleDeleteMessage = async (msg: MessageItem) => {
+    try {
+      await softDeleteMessage(msg.conversationId, msg.id);
+    } catch {
+      pushToast({ title: 'Could not delete message', tone: 'error' });
+    }
+  };
+
+  const handleToggleReaction = async (messageId: string, emoji: string) => {
+    if (!activeConvId) return;
+    const msg = activeMessages.find((m) => m.id === messageId);
+    const alreadyReacted = Boolean(
+      msg?.reactions.find((r) => r.emoji === emoji && r.reactedByMe)
+    );
+    await toggleMessageReaction(activeConvId, messageId, user.id, emoji, alreadyReacted);
+  };
+
+  const handleForwardMessage = async (msg: MessageItem, targetConversationIds: string[]) => {
+    try {
+      await Promise.all(
+        targetConversationIds.map(async (targetCid) => {
+          const clonedAttachments =
+            msg.attachments.length > 0
+              ? await Promise.all(
+                  msg.attachments.map((att) =>
+                    copyFirestoreAttachmentToConversation(att, targetCid, user.id)
+                  )
+                )
+              : [];
+          return sendMessage(targetCid, user, {
+            clientMessageId: crypto.randomUUID(),
+            messageType: msg.messageType,
+            body: msg.body,
+            replyTo: null,
+            attachments: clonedAttachments,
+            forwardedFromId: msg.id,
+          });
+        })
+      );
+      pushToast({ title: 'Message forwarded', tone: 'success' });
+    } catch {
+      pushToast({ title: 'Could not forward message', tone: 'error' });
+    }
+  };
+
+  const handleStartDirectChat = async (targetUserId: string) => {
+    try {
+      const convId = await createOrOpenDirectConversation(user, targetUserId);
+      setNavTab('chats');
+      setReplyTo(null);
+      setEditingMessage(null);
+      setActiveInboxConvId(convId);
+      setMobileChatOpen(true);
+    } catch (err) {
+      pushToast({
+        title: err instanceof Error ? err.message : 'Could not open conversation',
+        tone: 'error',
+      });
+    }
+  };
+
+  const handleOpenNewGroup = useCallback(() => {
+    if (!platformConfig.allowGroupCreation && !isAdmin) {
+      pushToast({
+        title: 'Group creation is currently paused by the platform administrator.',
+        tone: 'error',
+      });
+      return;
+    }
+    setNewGroupOpen(true);
+  }, [platformConfig.allowGroupCreation, isAdmin, pushToast]);
+
+  const handleCreateGroup = async (payload: {
+    title: string;
+    description: string;
+    memberIds: string[];
+  }) => {
+    if (!platformConfig.allowGroupCreation && !isAdmin) {
+      pushToast({
+        title: 'Group creation is currently disabled by the administrator.',
+        tone: 'error',
+      });
+      return;
+    }
+    try {
+      const convId = await createGroupConversation(user, payload);
+      setReplyTo(null);
+      setEditingMessage(null);
+      setActiveGroupConvId(convId);
+      setActiveInboxConvId(convId);
+      if (effectiveTab !== 'groups') {
+        setNavTab('chats');
+      }
+      setMobileChatOpen(true);
+    } catch (err) {
+      pushToast({
+        title: err instanceof Error ? err.message : 'Could not create group',
+        tone: 'error',
+      });
+    }
+  };
+
+  const patchConversation = useCallback(
+    async (
+      convId: string,
+      patch: {
+        isMuted?: boolean;
+        isPinned?: boolean;
+        markedUnread?: boolean;
+        clearHistory?: boolean;
+        title?: string;
+        description?: string;
+      },
+      toastMsg?: string
+    ) => {
+      try {
+        await updateConversationPrefs(convId, user.id, patch);
+        if (toastMsg) pushToast({ title: toastMsg, tone: 'info' });
+      } catch {
+        pushToast({ title: 'Could not update conversation', tone: 'error' });
+      }
+    },
+    [user.id, pushToast]
+  );
+
+  const handleSignOut = async () => {
+    try {
+      await signOut();
+    } finally {
+      router.replace('/auth/signin');
+    }
+  };
+
+  const showConversationList = effectiveTab === 'chats' || effectiveTab === 'groups';
+  const hasAnyGroups = useMemo(
+    () => conversations.some((c) => c.type === 'group'),
+    [conversations]
+  );
+  const activeBanner = platformConfig.announcementBanner.trim();
+  const showBanner = Boolean(activeBanner) && dismissedBannerText !== activeBanner;
+
+  return (
+    <div className="h-dvh w-full flex overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <NavigationRail
+        activeTab={effectiveTab}
+        onSelectTab={(t) => {
+          if (t === 'admin' && !isAdmin) return;
+          if (t !== effectiveTab) {
+            setInfoOpen(false);
+            setReplyTo(null);
+            setEditingMessage(null);
+            setInChatSearch('');
+          }
+          setNavTab(t);
+          if (t === 'groups' || t === 'contacts' || t === 'settings' || t === 'admin') {
+            setMobileChatOpen(false);
+          }
+        }}
+        totalUnread={totalUnread}
+        currentUser={user}
+        onSignOut={handleSignOut}
+        signingOut={signingOut}
+        hideMobileBar={mobileChatOpen && showConversationList}
+        isAdmin={isAdmin}
+      />
+
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        {showBanner && (
+          <div
+            role="status"
+            className={`shrink-0 px-4 py-2 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 text-xs ${
+              platformConfig.announcementTone === 'warning'
+                ? 'bg-[var(--status-warning)]/12 text-[var(--text-primary)]'
+                : 'bg-[var(--accent-soft)] text-[var(--text-primary)]'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Megaphone
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  platformConfig.announcementTone === 'warning'
+                    ? 'text-[var(--status-warning)]'
+                    : 'text-[var(--accent-primary)]'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="font-medium truncate">{activeBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDismissedBannerText(activeBanner)}
+              aria-label="Dismiss announcement"
+              className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 text-[var(--text-secondary)] shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        <div className="flex-1 flex min-w-0 min-h-0">
+          {effectiveTab === 'admin' && isAdmin ? (
+            <AdminPanelView
+              currentUser={user}
+              onNotify={(title, tone = 'info') => pushToast({ title, tone })}
+            />
+          ) : effectiveTab === 'contacts' ? (
+            <ContactsView
+              onStartDirectChat={handleStartDirectChat}
+              onNotify={(title, tone = 'info') => pushToast({ title, tone })}
+            />
+          ) : effectiveTab === 'settings' ? (
+            <SettingsView
+              user={user}
+              settings={settings}
+              onUserUpdated={(nextUser) => {
+                setUser(nextUser);
+                setCtxProfile(nextUser);
+              }}
+              onSettingsUpdated={(nextSettings) => {
+                setSettings(nextSettings);
+                setCtxSettings(nextSettings);
+              }}
+              onSignOut={handleSignOut}
+              signingOut={signingOut}
+              onNotify={(title, tone = 'info') => pushToast({ title, tone })}
+            />
+          ) : (
+            <div className="flex-1 flex min-w-0 min-h-0">
+              {/* Conversation List Panel */}
+              <div
+                className={`${
+                  mobileChatOpen ? 'hidden md:flex' : 'flex'
+                } w-full md:w-auto h-full min-h-0`}
+              >
+                <ConversationSidebar
+                  conversations={conversations}
+                  activeConversationId={activeConvId}
+                  onSelectConversation={handleSelectConversation}
+                  navTab={effectiveTab}
+                  typingByConversation={typingUsersByConv}
+                  currentUserId={user.id}
+                  onOpenNewDirect={() => setNewDirectOpen(true)}
+                  onOpenNewGroup={handleOpenNewGroup}
+                  connectionStatus={connectionStatus}
+                />
+              </div>
+
+          {/* Main Chat Workspace */}
+          <main
+            className={`${
+              mobileChatOpen ? 'flex' : 'hidden md:flex'
+            } flex-1 flex-col min-w-0 min-h-0 bg-[var(--bg-workspace)]`}
+          >
+            {activeConversation ? (
+              <>
+                <ChatHeader
+                  conversation={activeConversation}
+                  typingUsers={typingUsersByConv[activeConversation.id] ?? []}
+                  onBackMobile={() => setMobileChatOpen(false)}
+                  onToggleInfo={() => setInfoOpen((v) => !v)}
+                  infoOpen={infoOpen}
+                  searchQuery={inChatSearch}
+                  onSearchChange={setInChatSearch}
+                  onStartCall={() => {
+                    if (!activeConversation.peerUser) return;
+                    const callId =
+                      typeof crypto !== 'undefined' && crypto.randomUUID
+                        ? crypto.randomUUID()
+                        : `call-${Date.now()}`;
+                    setIncomingCallSignals([]);
+                    setActiveCall({
+                      callId,
+                      conversationId: activeConversation.id,
+                      peerUserId: activeConversation.peerUser.id,
+                      peerName: activeConversation.peerUser.displayName,
+                      peerAvatarUrl: activeConversation.peerUser.avatarUrl,
+                      callKind: 'audio',
+                      direction: 'outgoing',
+                      status: 'ringing',
+                    });
+                  }}
+                  onTogglePin={() =>
+                    patchConversation(activeConversation.id, {
+                      isPinned: !activeConversation.isPinned,
+                    })
+                  }
+                  onToggleMute={() =>
+                    patchConversation(activeConversation.id, {
+                      isMuted: !activeConversation.isMuted,
+                    })
+                  }
+                  onMarkUnread={() => {
+                    void patchConversation(activeConversation.id, { markedUnread: true });
+                    setMobileChatOpen(false);
+                  }}
+                  onClearHistory={() =>
+                    patchConversation(
+                      activeConversation.id,
+                      { clearHistory: true },
+                      'Chat history cleared'
+                    )
+                  }
+                />
+
+                <MessageList
+                  key={activeConversation.id}
+                  conversationId={activeConversation.id}
+                  messages={activeMessages}
+                  currentUserId={user.id}
+                  isGroup={activeConversation.type === 'group'}
+                  lastReadAt={activeConversation.lastReadAt}
+                  hasMore={Boolean(hasMoreByConv[activeConversation.id])}
+                  loadingOlder={loadingOlder}
+                  loadingInitial={messagesByConv[activeConversation.id] === undefined}
+                  typingUsers={typingUsersByConv[activeConversation.id] ?? []}
+                  onLoadOlder={async () => {
+                    if (loadingOlder) return;
+                    setLoadingOlder(true);
+                    setLimitByConv((prev) => ({
+                      ...prev,
+                      [activeConversation.id]: (prev[activeConversation.id] ?? DEFAULT_MSG_LIMIT) + 40,
+                    }));
+                    setTimeout(() => setLoadingOlder(false), 350);
+                  }}
+                  onReply={(msg) => {
+                    setEditingMessage(null);
+                    setReplyTo(msg);
+                  }}
+                  onEdit={(msg) => {
+                    setReplyTo(null);
+                    setEditingMessage(msg);
+                  }}
+                  onDelete={handleDeleteMessage}
+                  onForward={(msg) => setForwardTarget(msg)}
+                  onShowInfo={(msg) => setInfoMessage(msg)}
+                  onToggleReaction={handleToggleReaction}
+                  onRetrySend={(msg) =>
+                    handleSendMessage({
+                      body: msg.body,
+                      messageType: msg.messageType,
+                      replyToId: msg.replyToId,
+                      attachments: msg.attachments,
+                      existingClientMessageId: msg.clientMessageId,
+                    })
+                  }
+                  onOpenImage={(att) => setLightboxAtt(att)}
+                  onCopyText={(txt) => {
+                    navigator.clipboard?.writeText(txt).catch(() => undefined);
+                    pushToast({ title: 'Copied to clipboard', tone: 'info' });
+                  }}
+                />
+
+                <MessageComposer
+                  key={`${activeConversation.id}:${editingMessage?.id ?? 'compose'}`}
+                  conversationId={activeConversation.id}
+                  userId={user.id}
+                  replyTo={replyTo}
+                  editingMessage={editingMessage}
+                  isBlocked={Boolean(activeConversation.peerUser?.isBlocked)}
+                  onCancelReply={() => setReplyTo(null)}
+                  onCancelEdit={() => setEditingMessage(null)}
+                  onSendMessage={handleSendMessage}
+                  onSaveEdit={handleSaveEdit}
+                  onTypingSignal={(isTyping) => {
+                    void setTypingIndicator(activeConversation.id, user, isTyping);
+                  }}
+                  onNotifyError={(msg) => pushToast({ title: msg, tone: 'error' })}
+                />
+              </>
+            ) : effectiveTab === 'groups' ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                <div className="w-14 h-14 rounded-2xl bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center mb-5">
+                  <Users className="w-7 h-7" aria-hidden="true" />
+                </div>
+                <h2 className="font-display text-xl font-bold text-[var(--text-primary)]">
+                  {hasAnyGroups ? 'Select a group' : 'No groups yet'}
+                </h2>
+                <p className="mt-1.5 text-sm text-[var(--text-secondary)] max-w-sm">
+                  {hasAnyGroups
+                    ? 'Choose a group from the sidebar to open its messages, or create a new group space.'
+                    : 'Create a group space to chat and collaborate with multiple people in one place.'}
+                </p>
+                <div className="mt-5 flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleOpenNewGroup}
+                    className="h-10 px-4 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+                  >
+                    <Users className="w-4 h-4" aria-hidden="true" />
+                    Create Group
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                <KestrelLogo size={48} className="mb-5 opacity-90" />
+                <h2 className="font-display text-xl font-bold text-[var(--text-primary)]">
+                  Select a conversation
+                </h2>
+                <p className="mt-1.5 text-sm text-[var(--text-secondary)] max-w-sm">
+                  Choose an existing chat from the sidebar or start a new direct message or group space.
+                </p>
+                <div className="mt-5 flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setNewDirectOpen(true)}
+                    className="h-10 px-4 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-2 transition-colors"
+                  >
+                    <MessageSquare className="w-4 h-4" aria-hidden="true" />
+                    New Message
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleOpenNewGroup}
+                    className="h-10 px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)] transition-colors"
+                  >
+                    New Group
+                  </button>
+                </div>
+              </div>
+            )}
+          </main>
+
+          {/* Contextual Info Drawer */}
+          <AnimatePresence>
+            {infoOpen && activeConversation && (
+              <InfoDrawer
+                conversation={activeConversation}
+                messages={activeMessages}
+                currentUserId={user.id}
+                onClose={() => setInfoOpen(false)}
+                onToggleMute={() =>
+                  patchConversation(activeConversation.id, {
+                    isMuted: !activeConversation.isMuted,
+                  })
+                }
+                onTogglePin={() =>
+                  patchConversation(activeConversation.id, {
+                    isPinned: !activeConversation.isPinned,
+                  })
+                }
+                onClearHistory={() =>
+                  patchConversation(
+                    activeConversation.id,
+                    { clearHistory: true },
+                    'Chat history cleared'
+                  )
+                }
+                onToggleBlock={async (targetUserId, block) => {
+                  await toggleBlock(user.id, targetUserId, block);
+                  pushToast({ title: block ? 'User blocked' : 'User unblocked', tone: 'info' });
+                }}
+                onToggleContact={async (targetUserId, add) => {
+                  await toggleContact(user.id, targetUserId, add);
+                  pushToast({
+                    title: add ? 'Added to contacts' : 'Removed from contacts',
+                    tone: 'success',
+                  });
+                }}
+                onOpenReport={(targetUserId) => setReportUserId(targetUserId)}
+                onGroupAction={async (payload) => {
+                  try {
+                    await manageGroupMember(activeConversation.id, payload);
+                    if (payload.action === 'remove' && payload.targetUserId === user.id) {
+                      setInfoOpen(false);
+                      setActiveInboxConvId((curr) =>
+                        curr === activeConversation.id ? null : curr
+                      );
+                      setActiveGroupConvId((curr) =>
+                        curr === activeConversation.id ? null : curr
+                      );
+                    }
+                  } catch (err) {
+                    pushToast({
+                      title: err instanceof Error ? err.message : 'Action failed',
+                      tone: 'error',
+                    });
+                  }
+                }}
+                onUpdateGroupMeta={async (title, description) => {
+                  await patchConversation(activeConversation.id, { title, description }, 'Group updated');
+                }}
+              />
+            )}
+          </AnimatePresence>
+        </div>
+          )}
+        </div>
+      </div>
+
+      {/* Modals & Call Overlay */}
+      <NewDirectModal
+        open={newDirectOpen}
+        onClose={() => setNewDirectOpen(false)}
+        onStartDirect={handleStartDirectChat}
+      />
+      <NewGroupModal
+        open={newGroupOpen}
+        onClose={() => setNewGroupOpen(false)}
+        onCreateGroup={handleCreateGroup}
+      />
+      <ForwardModal
+        message={forwardTarget}
+        conversations={conversations}
+        onClose={() => setForwardTarget(null)}
+        onForward={handleForwardMessage}
+      />
+      <MessageInfoModal message={infoMessage} onClose={() => setInfoMessage(null)} />
+      <ImageLightboxModal attachment={lightboxAtt} onClose={() => setLightboxAtt(null)} />
+      <ReportModal
+        targetUserId={reportUserId}
+        onClose={() => setReportUserId(null)}
+        onSubmitReport={async (payload) => {
+          await submitAbuseReport(user.id, payload);
+          pushToast({ title: 'Report submitted', tone: 'success' });
+        }}
+      />
+
+      {activeCall && (
+        <CallOverlay
+          key={activeCall.callId}
+          session={activeCall}
+          soundEnabled={settings.notificationPreferences.sound}
+          onStatusChange={setCallOverlayStatus}
+          sendSignal={async (targetUserId, conversationId, signal) => {
+            try {
+              await sendCallSignal(conversationId, user, targetUserId, signal);
+            } catch (err) {
+              console.error('[CallOverlay] Signaling write failed:', err);
+            }
+          }}
+          incomingSignals={incomingCallSignals}
+          onConsumeSignals={handleConsumeCallSignals}
+          onCloseCall={() => {
+            if (activeCallNotifCloseRef.current) {
+              activeCallNotifCloseRef.current();
+              activeCallNotifCloseRef.current = null;
+            }
+            void closeDesktopNotificationsByTag(`kestrel-call-${activeCall.callId}`);
+            setCallOverlayStatus(null);
+            setActiveCall(null);
+            setIncomingCallSignals([]);
+          }}
+          onNotifyError={(msg) => pushToast({ title: msg, tone: 'error' })}
+        />
+      )}
+
+      <OfflineIndicator />
+    </div>
+  );
+}
