@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+import Script from 'next/script';
 import { Bricolage_Grotesque, Plus_Jakarta_Sans, JetBrains_Mono } from 'next/font/google';
 import './globals.css';
 import { ThemeProvider } from '@/components/providers/ThemeProvider';
@@ -72,6 +73,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       className={`${displayFont.variable} ${sansFont.variable} ${monoFont.variable}`}
     >
       <body className="antialiased selection:bg-blue-600/20 selection:text-blue-900 dark:selection:text-blue-100" suppressHydrationWarning>
+        <Script src="/extension-guard.js" strategy="beforeInteractive" />
         <ErrorBoundary>
           <FirebaseProvider>
             <ThemeProvider>

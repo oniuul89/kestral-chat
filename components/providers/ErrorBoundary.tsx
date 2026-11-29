@@ -2,6 +2,10 @@
 
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import {
+  extractErrorDescriptor,
+  isBrowserExtensionError,
+} from '@/lib/browser/extension-errors';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -18,22 +22,24 @@ export class ErrorBoundary extends React.Component<
   }
 
   private handleWindowError = (event: ErrorEvent): void => {
-    const src = event.filename || '';
-    const stack =
-      event.error && typeof event.error === 'object' && 'stack' in event.error
-        ? String((event.error as { stack?: unknown }).stack || '')
-        : '';
-    const isExtensionError =
-      src.startsWith('chrome-extension://') ||
-      src.startsWith('moz-extension://') ||
-      src.startsWith('safari-extension://') ||
-      (!src &&
-        (stack.includes('chrome-extension://') ||
-          stack.includes('moz-extension://') ||
-          stack.includes('safari-extension://')) &&
-        !stack.includes(window.location.origin));
+    const descriptor = extractErrorDescriptor(event.error, {
+      filename: event.filename || '',
+      message: event.message || '',
+      appOrigin: typeof window !== 'undefined' ? window.location.origin : '',
+    });
 
-    if (isExtensionError) {
+    if (isBrowserExtensionError(descriptor)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+
+  private handleUnhandledRejection = (event: PromiseRejectionEvent): void => {
+    const descriptor = extractErrorDescriptor(event.reason, {
+      appOrigin: typeof window !== 'undefined' ? window.location.origin : '',
+    });
+
+    if (isBrowserExtensionError(descriptor)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     }
@@ -41,10 +47,12 @@ export class ErrorBoundary extends React.Component<
 
   componentDidMount(): void {
     window.addEventListener('error', this.handleWindowError, true);
+    window.addEventListener('unhandledrejection', this.handleUnhandledRejection, true);
   }
 
   componentWillUnmount(): void {
     window.removeEventListener('error', this.handleWindowError, true);
+    window.removeEventListener('unhandledrejection', this.handleUnhandledRejection, true);
   }
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {

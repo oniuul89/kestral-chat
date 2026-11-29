@@ -352,19 +352,6 @@ export function SettingsView({
           </div>
           <div className="flex items-center gap-2">
             <PWAInstallButton />
-            <button
-              type="button"
-              onClick={onSignOut}
-              disabled={signingOut}
-              className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] px-3.5 py-2 text-xs font-semibold text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 transition-colors disabled:opacity-55 whitespace-nowrap shrink-0"
-            >
-              {signingOut ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              )}
-              <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>
-            </button>
           </div>
         </div>
 
@@ -618,10 +605,18 @@ export function SettingsView({
         </section>
 
         {/* Appearance */}
-        <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 sm:p-6 space-y-4">
-          <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-            Appearance
-          </h2>
+        <section
+          aria-label="Appearance"
+          className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 sm:p-6 space-y-4"
+        >
+          <div>
+            <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
+              Appearance
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              Switch between Light mode, Dark mode, or your device theme.
+            </p>
+          </div>
           <div className="grid grid-cols-3 gap-2.5">
             {(
               [
@@ -929,6 +924,43 @@ export function SettingsView({
           <p className="text-[11px] text-[var(--text-muted)]">
             WebRTC calling uses multi-provider STUN ICE negotiation with automatic TURN relay fallback for strict mobile and firewall networks.
           </p>
+        </section>
+
+        {/* Sign Out / Account Session */}
+        <section
+          aria-label="Account Session"
+          className="rounded-2xl border border-[var(--status-danger)]/25 bg-[var(--bg-canvas)] p-5 sm:p-6"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="min-w-0 space-y-1">
+              <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
+                Sign Out
+              </h2>
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                Signed in as{' '}
+                <span className="font-semibold text-[var(--text-primary)]">
+                  {user.displayName}
+                </span>{' '}
+                <span className="font-mono-tabular text-[var(--text-muted)]">
+                  ({user.email})
+                </span>
+                . Sign out of Kestrel on this device.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onSignOut}
+              disabled={signingOut}
+              className="inline-flex items-center justify-center gap-2 h-10 px-4 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger)]/10 hover:bg-[var(--status-danger)] hover:text-white text-xs font-semibold text-[var(--status-danger)] transition-colors disabled:opacity-55 whitespace-nowrap shrink-0"
+            >
+              {signingOut ? (
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <LogOut className="w-4 h-4" aria-hidden="true" />
+              )}
+              <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>
+            </button>
+          </div>
         </section>
       </div>
 

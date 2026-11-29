@@ -1324,8 +1324,6 @@ export function MessagingWorkspace({
         }}
         totalUnread={totalUnread}
         currentUser={user}
-        onSignOut={handleSignOut}
-        signingOut={signingOut}
         hideMobileBar={mobileChatOpen && showConversationList}
       />
 

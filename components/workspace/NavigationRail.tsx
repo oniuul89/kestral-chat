@@ -2,19 +2,14 @@
 
 import React from 'react';
 import {
-  Loader2,
-  LogOut,
   MessageSquare,
-  Moon,
   Settings,
-  Sun,
   UserPlus,
   Users,
 } from 'lucide-react';
 import { KestrelLogo } from '@/components/brand/KestrelLogo';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { PWAInstallButton } from '@/components/pwa/PWAInstallButton';
-import { useTheme } from '@/components/providers/ThemeProvider';
 import type { UserProfile } from '@/types/messaging';
 
 export type WorkspaceNavTab = 'chats' | 'contacts' | 'groups' | 'settings';
@@ -24,8 +19,6 @@ interface NavigationRailProps {
   onSelectTab: (tab: WorkspaceNavTab) => void;
   totalUnread: number;
   currentUser: UserProfile;
-  onSignOut: () => void;
-  signingOut?: boolean;
   hideMobileBar?: boolean;
 }
 
@@ -34,12 +27,8 @@ export function NavigationRail({
   onSelectTab,
   totalUnread,
   currentUser,
-  onSignOut,
-  signingOut = false,
   hideMobileBar = false,
 }: NavigationRailProps) {
-  const { resolvedTheme, toggleTheme } = useTheme();
-
   const navItems: {
     id: WorkspaceNavTab;
     label: string;
@@ -123,29 +112,9 @@ export function NavigationRail({
 
           <button
             type="button"
-            onClick={toggleTheme}
-            aria-label={`Switch to ${resolvedTheme === 'dark' ? 'light' : 'dark'} mode`}
-            title={`Switch to ${resolvedTheme === 'dark' ? 'light' : 'dark'} mode`}
-            className="w-full rounded-xl flex flex-col lg:flex-row items-center justify-center lg:justify-start gap-1 lg:gap-2.5 px-1.5 lg:px-3 py-2 text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-colors"
-          >
-            {resolvedTheme === 'dark' ? (
-              <Sun className="w-4 h-4 shrink-0" aria-hidden="true" />
-            ) : (
-              <Moon className="w-4 h-4 shrink-0" aria-hidden="true" />
-            )}
-            <span className="text-[11px] lg:text-[13px] font-medium leading-tight truncate">
-              <span className="lg:hidden">Theme</span>
-              <span className="hidden lg:inline">
-                {resolvedTheme === 'dark' ? 'Light mode' : 'Dark mode'}
-              </span>
-            </span>
-          </button>
-
-          <button
-            type="button"
             onClick={() => onSelectTab('settings')}
-            aria-label={`Edit profile & photo for ${currentUser.displayName}`}
-            title="Edit profile & photo"
+            aria-label={`Edit profile & settings for ${currentUser.displayName}`}
+            title="Profile & settings"
             className="w-full rounded-xl flex flex-col lg:flex-row items-center justify-center lg:justify-start gap-1 lg:gap-2.5 px-1.5 lg:px-2.5 py-2 hover:bg-[var(--bg-surface)] transition-colors min-w-0 text-left"
           >
             <UserAvatar
@@ -164,24 +133,6 @@ export function NavigationRail({
               <span className="text-[11px] text-[var(--text-muted)] truncate">
                 @{currentUser.username}
               </span>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onSignOut}
-            disabled={signingOut}
-            aria-label={signingOut ? 'Signing out' : 'Sign out'}
-            title={signingOut ? 'Signing out…' : 'Sign out'}
-            className="w-full rounded-xl flex flex-col lg:flex-row items-center justify-center lg:justify-start gap-1 lg:gap-2.5 px-1.5 lg:px-3 py-2 text-[var(--text-muted)] hover:text-[var(--status-danger)] hover:bg-[var(--bg-surface)] transition-colors disabled:opacity-50"
-          >
-            {signingOut ? (
-              <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
-            ) : (
-              <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
-            )}
-            <span className="text-[11px] lg:text-[13px] font-medium leading-tight truncate">
-              {signingOut ? 'Signing out…' : 'Sign out'}
             </span>
           </button>
         </div>
