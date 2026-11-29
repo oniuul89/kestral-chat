@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   orderBy,
   query,
@@ -14,13 +15,16 @@ import {
 } from 'firebase/firestore';
 import { auth, db } from './client';
 import { handleFirestoreError, OperationType } from './errors';
-import type {
-  AdminConversationRecord,
-  AdminEntryRecord,
-  AdminPlatformConfig,
-  AdminReportRecord,
-  AdminReportStatus,
-  AdminUserRecord,
+import {
+  estimateUtf8Bytes,
+  toUtcDayKey,
+  type AdminConversationRecord,
+  type AdminConversationTelemetry,
+  type AdminGroupMemberRecord,
+  type AdminPlatformConfig,
+  type AdminReportRecord,
+  type AdminReportStatus,
+  type AdminUserRecord,
 } from '@/lib/admin/analytics';
 import type { MessageType } from '@/types/messaging';
 
@@ -58,16 +62,6 @@ export const DEFAULT_PLATFORM_CONFIG: AdminPlatformConfig = {
   updatedAt: null,
 };
 
-export async function checkIsExplicitAdminDoc(uid: string): Promise<boolean> {
-  if (!auth.currentUser || auth.currentUser.uid !== uid) return false;
-  try {
-    const snap = await getDoc(doc(db, 'admins', uid));
-    return snap.exists();
-  } catch {
-    return false;
-  }
-}
-
 export function subscribePlatformConfig(
   onChange: (config: AdminPlatformConfig) => void
 ): Unsubscribe {
@@ -89,7 +83,6 @@ export function subscribePlatformConfig(
       });
     },
     () => {
-      // Soft fallback if not yet created or user signed out
       onChange(DEFAULT_PLATFORM_CONFIG);
     }
   );
@@ -150,6 +143,7 @@ export function subscribeAdminConversations(
           type: data.type === 'group' ? 'group' : 'direct',
           title: String(data.title || ''),
           description: String(data.description || ''),
+          avatarUrl: data.avatarUrl ? String(data.avatarUrl) : null,
           createdBy: String(data.createdBy || ''),
           lastMessageId: String(data.lastMessageId || ''),
           lastMessagePreview: String(data.lastMessagePreview || ''),
@@ -225,34 +219,156 @@ export function subscribeAdminReports(
   );
 }
 
-export function subscribeAdminEntries(
-  onChange: (entries: AdminEntryRecord[]) => void,
-  onError?: (err: unknown) => void
-): Unsubscribe {
-  const path = 'admins';
-  return onSnapshot(
-    collection(db, 'admins'),
-    (snap) => {
-      const items: AdminEntryRecord[] = snap.docs.map((d) => {
-        const data = d.data() as Record<string, unknown>;
-        return {
-          uid: d.id,
-          email: String(data.email || ''),
-          grantedBy: String(data.grantedBy || ''),
-          createdAt: toIso(data.createdAt),
-        };
-      });
-      onChange(items);
-    },
-    (error) => {
-      if (!auth.currentUser) return;
-      if (onError) {
-        onError(error);
-        return;
+async function runInBatches<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += concurrency) {
+    const slice = items.slice(i, i + concurrency);
+    const batch = await Promise.all(slice.map(worker));
+    results.push(...batch);
+  }
+  return results;
+}
+
+export async function fetchAdminUserEmails(
+  userIds: string[]
+): Promise<Record<string, string>> {
+  const emailMap: Record<string, string> = {};
+  await runInBatches(userIds, 8, async (uid) => {
+    try {
+      const snap = await getDoc(doc(db, 'users', uid, 'private', 'settings'));
+      if (snap.exists()) {
+        const data = snap.data() as Record<string, unknown>;
+        if (typeof data.email === 'string' && data.email) {
+          emailMap[uid] = data.email;
+        }
       }
-      handleFirestoreError(error, OperationType.LIST, path);
+    } catch {
+      // Ignore missing or unreadable private doc
     }
-  );
+  });
+  return emailMap;
+}
+
+export async function fetchAdminConversationTelemetry(
+  conversationIds: string[],
+  nowMs: number = Date.now()
+): Promise<Record<string, AdminConversationTelemetry>> {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const cutoff24h = nowMs - dayMs;
+  const cutoff7d = nowMs - 7 * dayMs;
+
+  const entries = await runInBatches(conversationIds, 6, async (conversationId) => {
+    const messageTypeCounts: Record<MessageType, number> = {
+      text: 0,
+      image: 0,
+      audio: 0,
+      file: 0,
+      system: 0,
+    };
+    const dailyMessageCounts: Record<string, number> = {};
+
+    let memberCount = 0;
+    let messageCount = 0;
+    let messagesLast24h = 0;
+    let messagesLast7d = 0;
+    let messageBytes = 0;
+    let attachmentCount = 0;
+    let attachmentBytes = 0;
+
+    try {
+      const [membersSnap, messagesSnap, attachmentsSnap] = await Promise.all([
+        getDocs(collection(db, 'conversations', conversationId, 'members')),
+        getDocs(collection(db, 'conversations', conversationId, 'messages')),
+        getDocs(collection(db, 'conversations', conversationId, 'attachments')),
+      ]);
+
+      memberCount = membersSnap.size;
+      messageCount = messagesSnap.size;
+
+      for (const msgDoc of messagesSnap.docs) {
+        const d = msgDoc.data() as Record<string, unknown>;
+        const rawType = String(d.messageType || 'text') as MessageType;
+        const mType: MessageType = rawType in messageTypeCounts ? rawType : 'text';
+        messageTypeCounts[mType] += 1;
+
+        const iso = toIso(d.createdAt);
+        const ms = Date.parse(iso);
+        if (Number.isFinite(ms)) {
+          if (ms >= cutoff24h) messagesLast24h += 1;
+          if (ms >= cutoff7d) messagesLast7d += 1;
+          const dayKey = toUtcDayKey(new Date(ms));
+          dailyMessageCounts[dayKey] = (dailyMessageCounts[dayKey] ?? 0) + 1;
+        }
+
+        messageBytes += estimateUtf8Bytes({
+          id: msgDoc.id,
+          senderId: d.senderId,
+          senderName: d.senderName,
+          body: d.body,
+          messageType: mType,
+          attachments: d.attachments,
+        });
+      }
+
+      attachmentCount = attachmentsSnap.size;
+      for (const attDoc of attachmentsSnap.docs) {
+        const d = attDoc.data() as Record<string, unknown>;
+        const fileSize = typeof d.fileSize === 'number' && Number.isFinite(d.fileSize) ? d.fileSize : 0;
+        const inlineSize = typeof d.inlineData === 'string' ? estimateUtf8Bytes(d.inlineData) : 0;
+        attachmentBytes += Math.max(fileSize, inlineSize);
+      }
+    } catch {
+      // Soft fallback per conversation so one inaccessible thread never breaks the dashboard
+    }
+
+    const record: AdminConversationTelemetry = {
+      conversationId,
+      memberCount,
+      messageCount,
+      messagesLast24h,
+      messagesLast7d,
+      messageBytes,
+      attachmentCount,
+      attachmentBytes,
+      messageTypeCounts,
+      dailyMessageCounts,
+    };
+
+    return [conversationId, record] as const;
+  });
+
+  return Object.fromEntries(entries);
+}
+
+export async function fetchAdminGroupMembers(
+  conversationId: string
+): Promise<AdminGroupMemberRecord[]> {
+  const path = `conversations/${conversationId}/members`;
+  try {
+    const snap = await getDocs(collection(db, 'conversations', conversationId, 'members'));
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const rawRole = String(data.role || 'member');
+      const role: 'owner' | 'admin' | 'member' =
+        rawRole === 'owner' || rawRole === 'admin' ? rawRole : 'member';
+      return {
+        userId: d.id,
+        conversationId,
+        displayName: String(data.displayName || 'Member'),
+        username: String(data.username || 'user'),
+        avatarUrl: data.avatarUrl ? String(data.avatarUrl) : null,
+        role,
+        joinedAt: toIso(data.joinedAt),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+    return [];
+  }
 }
 
 export async function adminUpdateUserModeration(
@@ -273,6 +389,96 @@ export async function adminUpdateUserModeration(
     await updateDoc(doc(db, 'users', targetUid), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminRemoveUser(
+  targetUid: string,
+  actingAdminUid: string
+): Promise<void> {
+  if (!targetUid || targetUid === actingAdminUid) {
+    throw new Error('Cannot remove the active administrator account.');
+  }
+
+  const path = `users/${targetUid}`;
+  try {
+    // 1. Clean up per-user conversation index & remove them from each conversation's members list
+    const userConvsSnap = await getDocs(collection(db, 'users', targetUid, 'conversations'));
+    await runInBatches(userConvsSnap.docs, 6, async (convIndexDoc) => {
+      const cid = convIndexDoc.id;
+      try {
+        await deleteDoc(doc(db, 'conversations', cid, 'members', targetUid));
+      } catch {
+        // Member record might already be gone
+      }
+      await deleteDoc(convIndexDoc.ref);
+    });
+
+    // 2. Delete private settings, contacts, and blocks subcollections
+    const subcollections = ['private', 'contacts', 'blocks'] as const;
+    for (const sub of subcollections) {
+      const subSnap = await getDocs(collection(db, 'users', targetUid, sub));
+      await runInBatches(subSnap.docs, 8, async (d) => {
+        await deleteDoc(d.ref);
+      });
+    }
+
+    // 3. Delete any legacy /admins entry for this UID
+    try {
+      await deleteDoc(doc(db, 'admins', targetUid));
+    } catch {
+      // Ignore if none exists
+    }
+
+    // 4. Delete the public user profile document
+    await deleteDoc(doc(db, 'users', targetUid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function adminDeleteGroup(conversationId: string): Promise<void> {
+  const path = `conversations/${conversationId}`;
+  try {
+    // 1. Remove each member's conversation index entry and member document
+    const membersSnap = await getDocs(collection(db, 'conversations', conversationId, 'members'));
+    await runInBatches(membersSnap.docs, 6, async (memberDoc) => {
+      const uid = memberDoc.id;
+      try {
+        await deleteDoc(doc(db, 'users', uid, 'conversations', conversationId));
+      } catch {
+        // Ignore if index doc is already missing
+      }
+      await deleteDoc(memberDoc.ref);
+    });
+
+    // 2. Delete attachments and their binary chunks
+    const attachmentsSnap = await getDocs(
+      collection(db, 'conversations', conversationId, 'attachments')
+    );
+    await runInBatches(attachmentsSnap.docs, 4, async (attDoc) => {
+      const chunksSnap = await getDocs(
+        collection(db, 'conversations', conversationId, 'attachments', attDoc.id, 'chunks')
+      );
+      await runInBatches(chunksSnap.docs, 8, async (chunkDoc) => {
+        await deleteDoc(chunkDoc.ref);
+      });
+      await deleteDoc(attDoc.ref);
+    });
+
+    // 3. Delete messages, reactions, typing indicators, and call signals
+    const subcollections = ['messages', 'reactions', 'typing', 'calls'] as const;
+    for (const sub of subcollections) {
+      const snap = await getDocs(collection(db, 'conversations', conversationId, sub));
+      await runInBatches(snap.docs, 10, async (d) => {
+        await deleteDoc(d.ref);
+      });
+    }
+
+    // 4. Delete the conversation document itself
+    await deleteDoc(doc(db, 'conversations', conversationId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -320,40 +526,5 @@ export async function adminSavePlatformConfig(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
-export async function adminGrantAccess(
-  targetUid: string,
-  targetEmail: string,
-  grantedByUid: string
-): Promise<void> {
-  const cleanUid = clampStr(targetUid, 128);
-  const cleanEmail = clampStr(targetEmail, 160).toLowerCase();
-  if (!cleanUid || !/^[a-zA-Z0-9_-]+$/.test(cleanUid)) {
-    throw new Error('Provide a valid user UID.');
-  }
-  if (!cleanEmail || !cleanEmail.includes('@')) {
-    throw new Error('Provide a valid email address.');
-  }
-  const path = `admins/${cleanUid}`;
-  try {
-    await setDoc(doc(db, 'admins', cleanUid), {
-      uid: cleanUid,
-      email: cleanEmail,
-      grantedBy: clampStr(grantedByUid, 128),
-      createdAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
-}
-
-export async function adminRevokeAccess(targetUid: string): Promise<void> {
-  const path = `admins/${targetUid}`;
-  try {
-    await deleteDoc(doc(db, 'admins', targetUid));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

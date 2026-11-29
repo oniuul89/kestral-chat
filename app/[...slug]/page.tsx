@@ -7,7 +7,7 @@ export default async function SlugPage({
 }) {
   const resolved = await params;
   const tab = resolved.slug?.[0];
-  const validTabs = ['chats', 'contacts', 'groups', 'settings', 'admin'];
+  const validTabs = ['chats', 'contacts', 'groups', 'settings'];
   if (tab && validTabs.includes(tab)) {
     redirect(`/?tab=${tab}`);
   }

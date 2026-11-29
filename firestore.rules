@@ -31,16 +31,15 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
-    // Bootstrapped primary admin (JWT-only check with mandatory email_verified == true for zero-read list security)
+    // Dedicated platform admin (JWT-only check with mandatory email_verified == true for zero-read list security)
     function isBootstrappedAdmin() {
       return isVerifiedUser() &&
         'email' in request.auth.token &&
-        request.auth.token.email.lower() == 'oniuulhasanoni@gmail.com';
+        request.auth.token.email.lower() == 'mozammelhaquexo@gmail.com';
     }
 
     function isAdmin() {
-      return isBootstrappedAdmin() ||
-        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+      return isBootstrappedAdmin();
     }
 
     function isValidId(id) {
@@ -483,12 +482,12 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if false;
+      allow delete: if isAdmin() && isValidId(userId) && userId != request.auth.uid;
 
-      // Private PII + Settings (Owner only)
+      // Private PII + Settings (Owner or dedicated admin for user directory & removal)
       match /private/{docId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(docId);
-        allow list: if isOwner(userId);
+        allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(docId);
+        allow list: if isOwner(userId) || isAdmin();
         allow create: if isVerifiedOwner(userId) &&
           isValidId(userId) &&
           isValidId(docId) &&
@@ -504,13 +503,13 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'theme', 'notificationPreferences', 'privacyPreferences', 'updatedAt'
           ]);
-        allow delete: if false;
+        allow delete: if isAdmin() && isValidId(userId) && isValidId(docId) && userId != request.auth.uid;
       }
 
-      // Contacts (Owner only)
+      // Contacts (Owner or admin cleanup)
       match /contacts/{contactUserId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(contactUserId);
-        allow list: if isOwner(userId);
+        allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(contactUserId);
+        allow list: if isOwner(userId) || isAdmin();
         allow create: if isVerifiedOwner(userId) &&
           isValidId(userId) &&
           isValidId(contactUserId) &&
@@ -518,27 +517,27 @@ service cloud.firestore {
           incoming().createdAt == request.time &&
           exists(/databases/$(database)/documents/users/$(contactUserId));
         allow update: if false;
-        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(contactUserId);
+        allow delete: if (isVerifiedOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(contactUserId);
       }
 
-      // Blocks (Owner reads/writes; target can check single block doc)
+      // Blocks (Owner reads/writes; target can check single block doc; admin cleanup)
       match /blocks/{blockedUserId} {
         allow get: if isSignedIn() && isValidId(userId) && isValidId(blockedUserId) &&
-          (request.auth.uid == userId || request.auth.uid == blockedUserId);
-        allow list: if isOwner(userId);
+          (request.auth.uid == userId || request.auth.uid == blockedUserId || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
         allow create: if isVerifiedOwner(userId) &&
           isValidId(userId) &&
           isValidId(blockedUserId) &&
           isValidUserBlock(incoming(), userId, blockedUserId) &&
           incoming().createdAt == request.time;
         allow update: if false;
-        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(blockedUserId);
+        allow delete: if (isVerifiedOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(blockedUserId);
       }
 
       // Per-user conversation index (Zero get/exists in allow list)
       match /conversations/{conversationId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(conversationId);
-        allow list: if isOwner(userId);
+        allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(conversationId);
+        allow list: if isOwner(userId) || isAdmin();
         allow create: if isVerifiedUser() &&
           isValidId(userId) &&
           isValidId(conversationId) &&
@@ -574,7 +573,7 @@ service cloud.firestore {
             'lastReadAt', 'clearedBefore', 'updatedAt'
           ]);
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(conversationId) &&
-          (request.auth.uid == userId || isConversationAdmin(conversationId));
+          (request.auth.uid == userId || isConversationAdmin(conversationId) || isAdmin());
       }
     }
 
@@ -618,7 +617,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if false;
+      allow delete: if isAdmin() && isValidId(conversationId);
 
       // Members subcollection
       match /members/{memberId} {
@@ -692,13 +691,18 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() &&
           isValidId(conversationId) &&
           isValidId(memberId) &&
-          isConversationMember(conversationId) &&
           (
-            request.auth.uid == memberId ||
+            isAdmin() ||
             (
-              get(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group' &&
-              isConversationAdmin(conversationId) &&
-              existing().role != 'owner'
+              isConversationMember(conversationId) &&
+              (
+                request.auth.uid == memberId ||
+                (
+                  get(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group' &&
+                  isConversationAdmin(conversationId) &&
+                  existing().role != 'owner'
+                )
+              )
             )
           );
       }
@@ -706,9 +710,9 @@ service cloud.firestore {
       // Messages subcollection
       match /messages/{messageId} {
         allow get: if isSignedIn() && isValidId(conversationId) && isValidId(messageId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isAdmin());
         allow list: if isSignedIn() && isValidId(conversationId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isBootstrappedAdmin());
 
         allow create: if isVerifiedUser() &&
           isValidId(conversationId) &&
@@ -746,15 +750,15 @@ service cloud.firestore {
             )
           );
 
-        allow delete: if false;
+        allow delete: if isAdmin() && isValidId(conversationId) && isValidId(messageId);
       }
 
       // Reactions subcollection
       match /reactions/{reactionId} {
         allow get: if isSignedIn() && isValidId(conversationId) && isValidId(reactionId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isAdmin());
         allow list: if isSignedIn() && isValidId(conversationId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isBootstrappedAdmin());
 
         allow create: if isVerifiedUser() &&
           isValidId(conversationId) &&
@@ -769,16 +773,18 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() &&
           isValidId(conversationId) &&
           isValidId(reactionId) &&
-          existing().userId == request.auth.uid &&
-          isConversationMember(conversationId);
+          (
+            isAdmin() ||
+            (existing().userId == request.auth.uid && isConversationMember(conversationId))
+          );
       }
 
       // Typing indicators subcollection
       match /typing/{userId} {
         allow get: if isSignedIn() && isValidId(conversationId) && isValidId(userId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isAdmin());
         allow list: if isSignedIn() && isValidId(conversationId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isBootstrappedAdmin());
 
         allow create, update: if isVerifiedOwner(userId) &&
           isValidId(conversationId) &&
@@ -787,18 +793,17 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           isConversationMember(conversationId);
 
-        allow delete: if isVerifiedOwner(userId) &&
-          isValidId(conversationId) &&
+        allow delete: if isValidId(conversationId) &&
           isValidId(userId) &&
-          isConversationMember(conversationId);
+          (isAdmin() || (isVerifiedOwner(userId) && isConversationMember(conversationId)));
       }
 
       // WebRTC Call Signaling subcollection
       match /calls/{signalId} {
         allow get: if isSignedIn() && isValidId(conversationId) && isValidId(signalId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isAdmin());
         allow list: if isSignedIn() && isValidId(conversationId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isBootstrappedAdmin());
 
         allow create: if isVerifiedUser() &&
           isValidId(conversationId) &&
@@ -814,16 +819,21 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() &&
           isValidId(conversationId) &&
           isValidId(signalId) &&
-          isConversationMember(conversationId) &&
-          (existing().fromUserId == request.auth.uid || existing().targetUserId == request.auth.uid);
+          (
+            isAdmin() ||
+            (
+              isConversationMember(conversationId) &&
+              (existing().fromUserId == request.auth.uid || existing().targetUserId == request.auth.uid)
+            )
+          );
       }
 
-      // Shared durable conversation attachments (Master Gate: conversation members only)
+      // Shared durable conversation attachments (Master Gate: conversation members or admin telemetry/cleanup)
       match /attachments/{attachmentId} {
         allow get: if isSignedIn() && isValidId(conversationId) && isValidId(attachmentId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isAdmin());
         allow list: if isSignedIn() && isValidId(conversationId) &&
-          isConversationMember(conversationId);
+          (isConversationMember(conversationId) || isBootstrappedAdmin());
 
         allow create: if isVerifiedUser() &&
           isValidId(conversationId) &&
@@ -838,14 +848,16 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() &&
           isValidId(conversationId) &&
           isValidId(attachmentId) &&
-          isConversationMember(conversationId) &&
-          existing().uploaderId == request.auth.uid;
+          (
+            isAdmin() ||
+            (isConversationMember(conversationId) && existing().uploaderId == request.auth.uid)
+          );
 
         match /chunks/{chunkIndex} {
           allow get: if isSignedIn() && isValidId(conversationId) && isValidId(attachmentId) &&
-            isValidId(chunkIndex) && isConversationMember(conversationId);
+            isValidId(chunkIndex) && (isConversationMember(conversationId) || isAdmin());
           allow list: if isSignedIn() && isValidId(conversationId) && isValidId(attachmentId) &&
-            isConversationMember(conversationId);
+            (isConversationMember(conversationId) || isBootstrappedAdmin());
 
           allow create: if isVerifiedUser() &&
             isValidId(conversationId) &&
@@ -862,8 +874,10 @@ service cloud.firestore {
             isValidId(conversationId) &&
             isValidId(attachmentId) &&
             isValidId(chunkIndex) &&
-            isConversationMember(conversationId) &&
-            existing().uploaderId == request.auth.uid;
+            (
+              isAdmin() ||
+              (isConversationMember(conversationId) && existing().uploaderId == request.auth.uid)
+            );
         }
       }
     }

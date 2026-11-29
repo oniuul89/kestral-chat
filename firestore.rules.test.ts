@@ -42,8 +42,9 @@ test('firestore.rules restricts message body length to 4000 and attachments size
   assert.ok(rulesSource.includes(blueprint.entities.UserPublicProfile.properties.username.pattern));
 });
 
-test('firestore.rules restricts Admin RBAC exclusively to verified oniuulhasanoni@gmail.com and protects moderation paths', () => {
-  assert.match(rulesSource, /function\s+isBootstrappedAdmin\(\)[\s\S]*?oniuulhasanoni@gmail\.com/);
+test('firestore.rules restricts Admin RBAC exclusively to verified mozammelhaquexo@gmail.com and removes legacy admin', () => {
+  assert.match(rulesSource, /function\s+isBootstrappedAdmin\(\)[\s\S]*?mozammelhaquexo@gmail\.com/);
+  assert.equal(rulesSource.includes('oniuulhasanoni@gmail.com'), false);
   assert.match(rulesSource, /!\('isSuspended'\s+in\s+incoming\(\)\)/);
   assert.match(rulesSource, /match\s+\/adminConfig\/\{docId\}/);
   assert.match(rulesSource, /match\s+\/admins\/\{adminId\}/);

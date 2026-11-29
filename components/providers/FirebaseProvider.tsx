@@ -27,8 +27,7 @@ import {
   shouldFallbackToRedirectAuth,
 } from '@/lib/firebase/auth-helpers';
 import { bootstrapUserProfile, updatePresence } from '@/lib/firebase/messaging';
-import { checkIsExplicitAdminDoc } from '@/lib/firebase/admin';
-import { isPlatformAdminUser, PRIMARY_ADMIN_EMAIL } from '@/lib/admin/analytics';
+import { isPlatformAdminUser } from '@/lib/admin/analytics';
 import { isRunningInIframe } from '@/lib/messaging/alerts';
 import type { UserProfile, UserSettings } from '@/types/messaging';
 
@@ -94,7 +93,6 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [settings, setSettings] = useState<UserSettings | null>(null);
-  const [hasAdminDoc, setHasAdminDoc] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   const [redirectAuthPending, setRedirectAuthPending] = useState(() => {
@@ -128,7 +126,6 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         loadedProfileRef.current = null;
         setProfile(null);
         setSettings(null);
-        setHasAdminDoc(false);
         setBootstrapping(false);
         setAuthReady(true);
         return null;
@@ -146,17 +143,12 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
 
       setBootstrapping(true);
       try {
-        const isPrimary = (nextUser.email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
-        const [res, explicitAdmin] = await Promise.all([
-          bootstrapUserProfile(nextUser),
-          isPrimary ? Promise.resolve(false) : checkIsExplicitAdminDoc(nextUser.uid),
-        ]);
+        const res = await bootstrapUserProfile(nextUser);
         if (activeUidRef.current === nextUser.uid) {
           loadedUidRef.current = nextUser.uid;
           loadedProfileRef.current = res.user;
           setProfile(res.user);
           setSettings(res.settings);
-          setHasAdminDoc(explicitAdmin);
         }
         return res.user;
       } catch (err) {
@@ -255,7 +247,6 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         loadedProfileRef.current = null;
         setProfile(null);
         setSettings(null);
-        setHasAdminDoc(false);
         setBootstrapping(false);
         setAuthReady(true);
         return;
@@ -480,7 +471,6 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       setFirebaseUser(null);
       setProfile(null);
       setSettings(null);
-      setHasAdminDoc(false);
       setBootstrapError(null);
       setBootstrapping(false);
       setAuthReady(true);
@@ -493,7 +483,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     return auth.currentUser.getIdToken(forceRefresh);
   }, []);
 
-  const isAdmin = isPlatformAdminUser(firebaseUser, hasAdminDoc);
+  const isAdmin = isPlatformAdminUser(firebaseUser);
 
   return (
     <FirebaseContext.Provider

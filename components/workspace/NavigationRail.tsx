@@ -7,7 +7,6 @@ import {
   MessageSquare,
   Moon,
   Settings,
-  ShieldCheck,
   Sun,
   UserPlus,
   Users,
@@ -18,7 +17,7 @@ import { PWAInstallButton } from '@/components/pwa/PWAInstallButton';
 import { useTheme } from '@/components/providers/ThemeProvider';
 import type { UserProfile } from '@/types/messaging';
 
-export type WorkspaceNavTab = 'chats' | 'contacts' | 'groups' | 'settings' | 'admin';
+export type WorkspaceNavTab = 'chats' | 'contacts' | 'groups' | 'settings';
 
 interface NavigationRailProps {
   activeTab: WorkspaceNavTab;
@@ -28,7 +27,6 @@ interface NavigationRailProps {
   onSignOut: () => void;
   signingOut?: boolean;
   hideMobileBar?: boolean;
-  isAdmin?: boolean;
 }
 
 export function NavigationRail({
@@ -39,7 +37,6 @@ export function NavigationRail({
   onSignOut,
   signingOut = false,
   hideMobileBar = false,
-  isAdmin = false,
 }: NavigationRailProps) {
   const { resolvedTheme, toggleTheme } = useTheme();
 
@@ -54,7 +51,6 @@ export function NavigationRail({
     { id: 'contacts', label: 'Contacts', icon: UserPlus },
     { id: 'groups', label: 'Groups', icon: Users },
     { id: 'settings', label: 'Settings', icon: Settings },
-    ...(isAdmin ? [{ id: 'admin' as const, label: 'Admin Panel', shortLabel: 'Admin', icon: ShieldCheck }] : []),
   ];
 
   return (
@@ -197,7 +193,7 @@ export function NavigationRail({
           aria-label="Mobile Navigation"
           className="md:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--border-hairline)] bg-[var(--bg-workspace)]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)]"
         >
-          <div className={`grid ${isAdmin ? 'grid-cols-5' : 'grid-cols-4'} h-16`}>
+          <div className="grid grid-cols-4 h-16">
             {navItems.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;

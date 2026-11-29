@@ -206,7 +206,7 @@ export function computeSidebarLastMessageStatus(
   return 'sent';
 }
 
-export type WorkspaceTabKind = 'chats' | 'groups' | 'contacts' | 'settings' | 'admin';
+export type WorkspaceTabKind = 'chats' | 'groups' | 'contacts' | 'settings';
 
 /**
  * Resolves which conversation should be rendered in the active workspace pane
@@ -215,7 +215,7 @@ export type WorkspaceTabKind = 'chats' | 'groups' | 'contacts' | 'settings' | 'a
  * - In `chats` (Inbox), returns the selected inbox conversation (direct or group).
  * - In `groups`, ONLY returns a `group` conversation matching `activeGroupId`,
  *   ensuring direct messages never bleed into the Groups view.
- * - In non-chat tabs (`contacts`, `settings`, `admin`), returns `null`.
+ * - In non-chat tabs (`contacts`, `settings`), returns `null`.
  */
 export function resolveVisibleConversation<
   T extends { id: string; type: 'direct' | 'group' },

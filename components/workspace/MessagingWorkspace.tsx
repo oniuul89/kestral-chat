@@ -12,7 +12,6 @@ import { MessageComposer } from './MessageComposer';
 import { InfoDrawer } from './InfoDrawer';
 import { ContactsView } from './ContactsView';
 import { SettingsView } from './SettingsView';
-import { AdminPanelView } from './AdminPanelView';
 import {
   ForwardModal,
   ImageLightboxModal,
@@ -106,7 +105,6 @@ export function MessagingWorkspace({
   const {
     signOut,
     signingOut,
-    isAdmin,
     setProfile: setCtxProfile,
     setSettings: setCtxSettings,
   } = useFirebaseAuth();
@@ -115,7 +113,7 @@ export function MessagingWorkspace({
   const [settings, setSettings] = useState<UserSettings>(initialSettings);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [clearedBeforeByConv, setClearedBeforeByConv] = useState<Record<string, string | null>>({});
-  const validTabs: WorkspaceNavTab[] = ['chats', 'contacts', 'groups', 'settings', 'admin'];
+  const validTabs: WorkspaceNavTab[] = ['chats', 'contacts', 'groups', 'settings'];
   const [navTab, setNavTab] = useState<WorkspaceNavTab>(
     initialTab && validTabs.includes(initialTab as WorkspaceNavTab)
       ? (initialTab as WorkspaceNavTab)
@@ -202,7 +200,7 @@ export function MessagingWorkspace({
   const [latestBgSender, setLatestBgSender] = useState<string | null>(null);
   const activeCallNotifCloseRef = useRef<(() => void) | null>(null);
 
-  const effectiveTab: WorkspaceNavTab = navTab === 'admin' && !isAdmin ? 'chats' : navTab;
+  const effectiveTab: WorkspaceNavTab = navTab;
 
   const activeConversation = useMemo(
     () =>
@@ -977,7 +975,7 @@ export function MessagingWorkspace({
   };
 
   const handleOpenNewGroup = useCallback(() => {
-    if (!platformConfig.allowGroupCreation && !isAdmin) {
+    if (!platformConfig.allowGroupCreation) {
       pushToast({
         title: 'Group creation is currently paused by the platform administrator.',
         tone: 'error',
@@ -985,7 +983,7 @@ export function MessagingWorkspace({
       return;
     }
     setNewGroupOpen(true);
-  }, [platformConfig.allowGroupCreation, isAdmin, pushToast]);
+  }, [platformConfig.allowGroupCreation, pushToast]);
 
   const handleCreateGroup = async (payload: {
     title: string;
@@ -993,7 +991,7 @@ export function MessagingWorkspace({
     memberIds: string[];
     avatarUrl?: string | null;
   }) => {
-    if (!platformConfig.allowGroupCreation && !isAdmin) {
+    if (!platformConfig.allowGroupCreation) {
       const msg = 'Group creation is currently disabled by the administrator.';
       pushToast({ title: msg, tone: 'error' });
       throw new Error(msg);
@@ -1069,7 +1067,6 @@ export function MessagingWorkspace({
       <NavigationRail
         activeTab={effectiveTab}
         onSelectTab={(t) => {
-          if (t === 'admin' && !isAdmin) return;
           if (t !== effectiveTab) {
             setInfoOpen(false);
             setReplyTo(null);
@@ -1077,7 +1074,7 @@ export function MessagingWorkspace({
             setInChatSearch('');
           }
           setNavTab(t);
-          if (t === 'groups' || t === 'contacts' || t === 'settings' || t === 'admin') {
+          if (t === 'groups' || t === 'contacts' || t === 'settings') {
             setMobileChatOpen(false);
           }
         }}
@@ -1086,7 +1083,6 @@ export function MessagingWorkspace({
         onSignOut={handleSignOut}
         signingOut={signingOut}
         hideMobileBar={mobileChatOpen && showConversationList}
-        isAdmin={isAdmin}
       />
 
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -1122,12 +1118,7 @@ export function MessagingWorkspace({
         )}
 
         <div className="flex-1 flex min-w-0 min-h-0">
-          {effectiveTab === 'admin' && isAdmin ? (
-            <AdminPanelView
-              currentUser={user}
-              onNotify={(title, tone = 'info') => pushToast({ title, tone })}
-            />
-          ) : effectiveTab === 'contacts' ? (
+          {effectiveTab === 'contacts' ? (
             <ContactsView
               onStartDirectChat={handleStartDirectChat}
               onNotify={(title, tone = 'info') => pushToast({ title, tone })}
