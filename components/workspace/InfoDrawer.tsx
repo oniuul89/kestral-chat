@@ -3,16 +3,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  AlertCircle,
   Ban,
   BellOff,
   Camera,
   Check,
+  CheckCircle2,
   Eraser,
   FileText,
   Flag,
   Loader2,
   LogOut,
+  Pencil,
   Pin,
+  RotateCcw,
   Shield,
   Trash2,
   UserMinus,
@@ -28,6 +32,10 @@ import {
   searchUsersByUsername,
 } from '@/lib/firebase/messaging';
 import { processAvatarImageFile } from '@/lib/messaging/avatar';
+import {
+  GROUP_NICKNAME_MAX,
+  validateGroupNickname,
+} from '@/lib/messaging/group-nickname';
 import { triggerAttachmentDownload } from '@/lib/firebase/attachments';
 import type { ConversationSummary, MessageItem, PublicProfile } from '@/types/messaging';
 
@@ -35,6 +43,8 @@ interface InfoDrawerProps {
   conversation: ConversationSummary;
   messages: MessageItem[];
   currentUserId: string;
+  currentUserProfileName?: string;
+  initialEditNickname?: boolean;
   onClose: () => void;
   onToggleMute: () => void;
   onTogglePin: () => void;
@@ -49,6 +59,7 @@ interface InfoDrawerProps {
   }) => Promise<void>;
   onUpdateGroupMeta: (title: string, description: string) => Promise<void>;
   onUpdateGroupAvatar?: (avatarUrl: string) => Promise<void>;
+  onUpdateMyGroupNickname?: (nickname: string) => Promise<void>;
   onNotifyError?: (message: string) => void;
 }
 
@@ -56,6 +67,8 @@ export function InfoDrawer({
   conversation,
   messages,
   currentUserId,
+  currentUserProfileName,
+  initialEditNickname = false,
   onClose,
   onToggleMute,
   onTogglePin,
@@ -66,12 +79,27 @@ export function InfoDrawer({
   onGroupAction,
   onUpdateGroupMeta,
   onUpdateGroupAvatar,
+  onUpdateMyGroupNickname,
   onNotifyError,
 }: InfoDrawerProps) {
   const groupPhotoInputRef = useRef<HTMLInputElement>(null);
+  const myMember = useMemo(
+    () => conversation.members.find((m) => m.userId === currentUserId),
+    [conversation.members, currentUserId]
+  );
+  const currentGroupNickname = myMember?.groupNickname ?? '';
+  const effectiveMyGroupName =
+    currentGroupNickname || currentUserProfileName || myMember?.displayName || 'You';
+
   const [editingGroup, setEditingGroup] = useState(false);
   const [groupTitle, setGroupTitle] = useState(conversation.title);
   const [groupDesc, setGroupDesc] = useState(conversation.description);
+  const [editingNickname, setEditingNickname] = useState(
+    () => Boolean(initialEditNickname) && conversation.type === 'group'
+  );
+  const [nicknameInput, setNicknameInput] = useState(() => currentGroupNickname);
+  const [savingNickname, setSavingNickname] = useState(false);
+  const [nicknameServerError, setNicknameServerError] = useState<string | null>(null);
   const [updatingPhoto, setUpdatingPhoto] = useState(false);
   const [addQuery, setAddQuery] = useState('');
   const [directoryUsers, setDirectoryUsers] = useState<PublicProfile[]>([]);
@@ -83,6 +111,49 @@ export function InfoDrawer({
   const canManage = conversation.type === 'group' && canManageGroupMembers(conversation.myRole);
   const onlineMembersCount = conversation.members.filter((m) => m.isOnline).length;
   const loadingDirectory = showAddMember && !directoryLoaded;
+
+  const nicknameValidation = useMemo(
+    () => validateGroupNickname(nicknameInput, conversation.members, currentUserId),
+    [nicknameInput, conversation.members, currentUserId]
+  );
+
+  const handleSaveNickname = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateMyGroupNickname || savingNickname) return;
+    if (!nicknameValidation.valid) {
+      setNicknameServerError(nicknameValidation.error);
+      return;
+    }
+    setSavingNickname(true);
+    setNicknameServerError(null);
+    try {
+      await onUpdateMyGroupNickname(nicknameValidation.normalized);
+      setEditingNickname(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not update group name';
+      setNicknameServerError(msg);
+      onNotifyError?.(msg);
+    } finally {
+      setSavingNickname(false);
+    }
+  };
+
+  const handleResetNickname = async () => {
+    if (!onUpdateMyGroupNickname || savingNickname || !currentGroupNickname) return;
+    setSavingNickname(true);
+    setNicknameServerError(null);
+    try {
+      await onUpdateMyGroupNickname('');
+      setNicknameInput('');
+      setEditingNickname(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not reset group name';
+      setNicknameServerError(msg);
+      onNotifyError?.(msg);
+    } finally {
+      setSavingNickname(false);
+    }
+  };
 
   const existingMemberIds = useMemo(
     () => new Set(conversation.members.map((m) => m.userId)),
@@ -414,6 +485,142 @@ export function InfoDrawer({
           )}
         </div>
 
+        {/* My Per-Group Name (Isolated from Profile) */}
+        {conversation.type === 'group' && onUpdateMyGroupNickname && (
+          <div
+            data-testid="group-nickname-card"
+            className="border-t border-[var(--border-hairline)] pt-4 space-y-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold text-[var(--text-secondary)]">
+                My Name in This Group
+              </h4>
+              {!editingNickname && (
+                <button
+                  type="button"
+                  data-testid="edit-group-nickname-btn"
+                  onClick={() => {
+                    setNicknameInput(currentGroupNickname);
+                    setNicknameServerError(null);
+                    setEditingNickname(true);
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-primary)] hover:underline"
+                >
+                  <Pencil className="w-3 h-3" aria-hidden="true" />
+                  <span>{currentGroupNickname ? 'Change' : 'Set unique name'}</span>
+                </button>
+              )}
+            </div>
+
+            {editingNickname ? (
+              <form
+                onSubmit={handleSaveNickname}
+                className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 space-y-2.5"
+              >
+                <div className="space-y-1">
+                  <input
+                    type="text"
+                    autoFocus
+                    maxLength={GROUP_NICKNAME_MAX}
+                    value={nicknameInput}
+                    onChange={(e) => {
+                      setNicknameInput(e.target.value);
+                      setNicknameServerError(null);
+                    }}
+                    placeholder={currentUserProfileName || 'Enter a unique name for this group'}
+                    aria-label="Your unique name in this group"
+                    data-testid="group-nickname-input"
+                    className="w-full h-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/30 focus:border-[var(--accent-primary)]"
+                  />
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-[var(--text-muted)]">
+                      Only for this group · profile stays unchanged
+                    </span>
+                    <span className="font-mono-tabular text-[var(--text-muted)] shrink-0">
+                      {nicknameInput.trim().length}/{GROUP_NICKNAME_MAX}
+                    </span>
+                  </div>
+                </div>
+
+                {nicknameServerError || !nicknameValidation.valid ? (
+                  <p className="flex items-start gap-1.5 text-[11px] text-[var(--status-danger)] leading-snug">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      {nicknameServerError ||
+                        (!nicknameValidation.valid ? nicknameValidation.error : '')}
+                    </span>
+                  </p>
+                ) : !nicknameValidation.isClear &&
+                  nicknameValidation.normalized !== currentGroupNickname ? (
+                  <p className="flex items-center gap-1.5 text-[11px] text-[var(--status-online)]">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Unique in this group — ready to save</span>
+                  </p>
+                ) : null}
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  {currentGroupNickname ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleResetNickname()}
+                      disabled={savingNickname}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                      <span>Use profile name</span>
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingNickname(false);
+                        setNicknameInput(currentGroupNickname);
+                        setNicknameServerError(null);
+                      }}
+                      disabled={savingNickname}
+                      className="px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={
+                        savingNickname ||
+                        !nicknameValidation.valid ||
+                        nicknameValidation.normalized === currentGroupNickname
+                      }
+                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      {savingNickname && (
+                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      )}
+                      <span>Save</span>
+                    </button>
+                  </div>
+                </div>
+              </form>
+            ) : (
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                    {effectiveMyGroupName}
+                  </p>
+                  <span className="text-[10px] font-medium text-[var(--text-muted)] shrink-0">
+                    {currentGroupNickname ? 'Group name' : 'Profile default'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+                  Change how others see you in this group without changing your main profile.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Group Members */}
         {conversation.type === 'group' && (
           <div className="border-t border-[var(--border-hairline)] pt-4 space-y-3">
@@ -544,6 +751,21 @@ export function InfoDrawer({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
+                      {m.userId === currentUserId && onUpdateMyGroupNickname && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNicknameInput(currentGroupNickname);
+                            setNicknameServerError(null);
+                            setEditingNickname(true);
+                          }}
+                          title="Change my name in this group"
+                          aria-label="Change my name in this group"
+                          className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--accent-primary)] hover:bg-[var(--bg-workspace)]"
+                        >
+                          <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
                       {roleToggleable && (
                         <button
                           type="button"

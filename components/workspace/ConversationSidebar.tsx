@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from 'react';
 import {
+  AtSign,
   Check,
   CheckCheck,
   Clock,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { formatSidebarTime } from '@/lib/messaging/formatters';
+import { doesMessageMentionUser } from '@/lib/messaging/mentions';
 import type { ConversationSummary } from '@/types/messaging';
 import type { WorkspaceNavTab } from './NavigationRail';
 
@@ -27,6 +29,7 @@ interface ConversationSidebarProps {
   navTab: WorkspaceNavTab;
   typingByConversation: Record<string, string[]>;
   currentUserId: string;
+  currentUsername?: string;
   onOpenNewDirect: () => void;
   onOpenNewGroup: () => void;
   connectionStatus: 'connected' | 'connecting' | 'disconnected';
@@ -39,6 +42,7 @@ export function ConversationSidebar({
   navTab,
   typingByConversation,
   currentUserId,
+  currentUsername,
   onOpenNewDirect,
   onOpenNewGroup,
   connectionStatus,
@@ -248,6 +252,13 @@ export function ConversationSidebar({
             const typingNames = typingByConversation[conv.id] || [];
             const isTyping = typingNames.length > 0;
             const isOwnLast = conv.lastMessage?.senderId === currentUserId;
+            const hasUnreadMention =
+              conv.type === 'group' &&
+              conv.unreadCount > 0 &&
+              !isOwnLast &&
+              Boolean(conv.lastMessage) &&
+              !conv.lastMessage?.deletedAt &&
+              doesMessageMentionUser(conv.lastMessage?.body, currentUsername);
             const lastText = conv.lastMessage
               ? conv.lastMessage.deletedAt
                 ? 'Message deleted'
@@ -330,6 +341,15 @@ export function ConversationSidebar({
                       )}
                       {conv.isPinned && (
                         <Pin className="w-3 h-3 text-[var(--text-muted)]" aria-label="Pinned" />
+                      )}
+                      {hasUnreadMention && (
+                        <span
+                          aria-label="You were mentioned"
+                          title="You were mentioned"
+                          className="w-5 h-5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] border border-[var(--accent-primary)]/35 flex items-center justify-center shrink-0"
+                        >
+                          <AtSign className="w-3 h-3" aria-hidden="true" />
+                        </span>
                       )}
                       {conv.unreadCount > 0 && (
                         <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[var(--accent-primary)] text-white text-[11px] font-semibold font-mono-tabular flex items-center justify-center leading-none">

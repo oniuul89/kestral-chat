@@ -225,7 +225,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'userId', 'conversationId', 'displayName', 'username', 'avatarUrl',
-          'role', 'joinedAt', 'lastDeliveredAt', 'lastReadAt'
+          'role', 'joinedAt', 'lastDeliveredAt', 'lastReadAt', 'groupNickname', 'groupNicknameKey'
         ]) &&
         data.userId == memberId &&
         data.conversationId == conversationId &&
@@ -241,7 +241,27 @@ service cloud.firestore {
         data.role in ['owner', 'admin', 'member'] &&
         data.joinedAt is timestamp &&
         (!('lastDeliveredAt' in data) || data.lastDeliveredAt is timestamp) &&
-        (!('lastReadAt' in data) || data.lastReadAt is timestamp);
+        (!('lastReadAt' in data) || data.lastReadAt is timestamp) &&
+        (!('groupNickname' in data) || (data.groupNickname is string && data.groupNickname.size() <= 60)) &&
+        (!('groupNicknameKey' in data) || (data.groupNicknameKey is string && data.groupNicknameKey.size() <= 128));
+    }
+
+    function isValidGroupNicknameClaim(data, conversationId, nicknameKey) {
+      return data.keys().hasAll([
+          'conversationId', 'userId', 'nickname', 'nicknameKey', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'conversationId', 'userId', 'nickname', 'nicknameKey', 'updatedAt'
+        ]) &&
+        data.conversationId == conversationId &&
+        data.nicknameKey == nicknameKey &&
+        isValidId(data.conversationId) &&
+        isValidId(data.userId) &&
+        isValidId(data.nicknameKey) &&
+        data.nickname is string &&
+        data.nickname.size() >= 2 &&
+        data.nickname.size() <= 60 &&
+        data.updatedAt is timestamp;
     }
 
     function isValidMessage(data, conversationId, messageId) {
@@ -719,6 +739,13 @@ service cloud.firestore {
               ])
             ) ||
             (
+              request.auth.uid == memberId &&
+              get(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group' &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'groupNickname', 'groupNicknameKey'
+              ])
+            ) ||
+            (
               get(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group' &&
               isConversationAdmin(conversationId) &&
               existing().role != 'owner' &&
@@ -742,6 +769,46 @@ service cloud.firestore {
                   existing().role != 'owner'
                 )
               )
+            )
+          );
+      }
+
+      // Per-group unique nickname claims (Master Gate: group members only, strictly self-owned)
+      match /nicknames/{nicknameKey} {
+        allow get: if isSignedIn() && isValidId(conversationId) && isValidId(nicknameKey) &&
+          (isConversationMember(conversationId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(conversationId) &&
+          (isConversationMember(conversationId) || isBootstrappedAdmin());
+
+        allow create: if isVerifiedUser() &&
+          isValidId(conversationId) &&
+          isValidId(nicknameKey) &&
+          isValidGroupNicknameClaim(incoming(), conversationId, nicknameKey) &&
+          incoming().userId == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          isConversationMember(conversationId) &&
+          get(/databases/$(database)/documents/conversations/$(conversationId)).data.type == 'group';
+
+        allow update: if isVerifiedUser() &&
+          isValidId(conversationId) &&
+          isValidId(nicknameKey) &&
+          isValidGroupNicknameClaim(incoming(), conversationId, nicknameKey) &&
+          isConversationMember(conversationId) &&
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          incoming().conversationId == existing().conversationId &&
+          incoming().nicknameKey == existing().nicknameKey &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'updatedAt']);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(conversationId) &&
+          isValidId(nicknameKey) &&
+          (
+            isAdmin() ||
+            (
+              isConversationMember(conversationId) &&
+              (existing().userId == request.auth.uid || isConversationAdmin(conversationId))
             )
           );
       }

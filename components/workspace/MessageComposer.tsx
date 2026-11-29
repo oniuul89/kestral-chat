@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  AtSign,
   FileText,
   Loader2,
   Mic,
@@ -11,12 +12,24 @@ import {
   Smile,
   Square,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
+import { UserAvatar } from '@/components/ui/UserAvatar';
 import { formatDuration, formatFileSize } from '@/lib/messaging/formatters';
 import { MAX_INLINE_DATA_URL_BYTES } from '@/lib/messaging/attachments';
 import { uploadConversationAttachment } from '@/lib/firebase/attachments';
-import type { AttachmentItem, MessageItem, MessageType } from '@/types/messaging';
+import {
+  filterMentionCandidates,
+  findActiveMentionTrigger,
+  insertMentionAtTrigger,
+} from '@/lib/messaging/mentions';
+import type {
+  AttachmentItem,
+  ConversationMemberItem,
+  MessageItem,
+  MessageType,
+} from '@/types/messaging';
 
 const EMOJI_PALETTE = [
   '😀', '😂', '🥹', '😍', '🤔', '🙌', '👍', '👎',
@@ -39,6 +52,8 @@ interface StagedAttachment {
 interface MessageComposerProps {
   conversationId: string;
   userId: string;
+  isGroup?: boolean;
+  members?: ConversationMemberItem[];
   replyTo: MessageItem | null;
   editingMessage: MessageItem | null;
   isBlocked: boolean;
@@ -58,6 +73,8 @@ interface MessageComposerProps {
 export function MessageComposer({
   conversationId,
   userId,
+  isGroup = false,
+  members,
   replyTo,
   editingMessage,
   isBlocked,
@@ -69,9 +86,36 @@ export function MessageComposer({
   onNotifyError,
 }: MessageComposerProps) {
   const [text, setText] = useState(() => editingMessage?.body ?? '');
+  const [cursorPos, setCursorPos] = useState<number>(() => (editingMessage?.body ?? '').length);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [dismissedMentionAt, setDismissedMentionAt] = useState<number | null>(null);
   const [staged, setStaged] = useState<StagedAttachment[]>([]);
   const [showEmoji, setShowEmoji] = useState(false);
   const [sending, setSending] = useState(false);
+
+  const activeMentionTrigger = useMemo(() => {
+    if (!isGroup || !members || members.length === 0) return null;
+    const trigger = findActiveMentionTrigger(text, cursorPos);
+    if (!trigger) return null;
+    if (dismissedMentionAt !== null && trigger.startIndex === dismissedMentionAt) {
+      return null;
+    }
+    return trigger;
+  }, [isGroup, members, text, cursorPos, dismissedMentionAt]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!activeMentionTrigger || !members) return [];
+    return filterMentionCandidates(members, userId, activeMentionTrigger.query);
+  }, [activeMentionTrigger, members, userId]);
+
+  const mentionMenuOpen = Boolean(activeMentionTrigger && mentionCandidates.length > 0);
+  const safeMentionIndex = mentionMenuOpen
+    ? ((mentionIndex % mentionCandidates.length) + mentionCandidates.length) %
+      mentionCandidates.length
+    : 0;
+  const canMentionMembers = Boolean(
+    isGroup && members && members.some((m) => m.userId && m.userId !== userId)
+  );
 
   // Voice recording state
   const [recording, setRecording] = useState(false);
@@ -109,28 +153,81 @@ export function MessageComposer({
     el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
   }, [text]);
 
-  const handleTextChange = (value: string) => {
-    setText(value);
-    const now = Date.now();
-    if (value.trim().length > 0 && now - lastTypingSentRef.current > 2400) {
-      lastTypingSentRef.current = now;
-      isTypingActiveRef.current = true;
-      onTypingSignal(true);
-    }
-    if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
-    if (value.trim().length === 0) {
-      if (isTypingActiveRef.current) {
-        isTypingActiveRef.current = false;
-        onTypingSignal(false);
+  const handleTextChange = useCallback(
+    (value: string, nextCursor?: number) => {
+      setText(value);
+      const resolvedCursor = typeof nextCursor === 'number' ? nextCursor : value.length;
+      setCursorPos(resolvedCursor);
+      setMentionIndex(0);
+      if (dismissedMentionAt !== null) {
+        const nextTrigger = findActiveMentionTrigger(value, resolvedCursor);
+        if (!nextTrigger || nextTrigger.startIndex !== dismissedMentionAt) {
+          setDismissedMentionAt(null);
+        }
       }
-      return;
-    }
-    typingStopTimerRef.current = setTimeout(() => {
-      if (isTypingActiveRef.current) {
-        isTypingActiveRef.current = false;
-        onTypingSignal(false);
+      const now = Date.now();
+      if (value.trim().length > 0 && now - lastTypingSentRef.current > 2400) {
+        lastTypingSentRef.current = now;
+        isTypingActiveRef.current = true;
+        onTypingSignal(true);
       }
-    }, 2800);
+      if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
+      if (value.trim().length === 0) {
+        if (isTypingActiveRef.current) {
+          isTypingActiveRef.current = false;
+          onTypingSignal(false);
+        }
+        return;
+      }
+      typingStopTimerRef.current = setTimeout(() => {
+        if (isTypingActiveRef.current) {
+          isTypingActiveRef.current = false;
+          onTypingSignal(false);
+        }
+      }, 2800);
+    },
+    [dismissedMentionAt, onTypingSignal]
+  );
+
+  const handleSelectMention = (username: string) => {
+    if (!activeMentionTrigger) return;
+    const { nextText, nextCursorPos } = insertMentionAtTrigger(
+      text,
+      activeMentionTrigger,
+      username
+    );
+    setDismissedMentionAt(null);
+    setMentionIndex(0);
+    handleTextChange(nextText, nextCursorPos);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursorPos, nextCursorPos);
+      }
+    });
+  };
+
+  const handleInsertAtTrigger = () => {
+    const el = textareaRef.current;
+    const pos = el?.selectionStart ?? text.length;
+    const before = text.slice(0, pos);
+    const after = text.slice(pos);
+    const needsLeadingSpace = before.length > 0 && !/[\s([{"']$/.test(before);
+    const insertion = needsLeadingSpace ? ' @' : '@';
+    const nextText = `${before}${insertion}${after}`;
+    const nextCursorPos = before.length + insertion.length;
+    setShowEmoji(false);
+    setDismissedMentionAt(null);
+    setMentionIndex(0);
+    handleTextChange(nextText, nextCursorPos);
+    requestAnimationFrame(() => {
+      const target = textareaRef.current;
+      if (target) {
+        target.focus();
+        target.setSelectionRange(nextCursorPos, nextCursorPos);
+      }
+    });
   };
 
   const uploadFileWithProgress = async (
@@ -399,6 +496,9 @@ export function MessageComposer({
     }
 
     setText('');
+    setCursorPos(0);
+    setDismissedMentionAt(null);
+    setMentionIndex(0);
     setStaged([]);
     setShowEmoji(false);
     textareaRef.current?.focus();
@@ -586,6 +686,74 @@ export function MessageComposer({
         </div>
       ) : (
         <div className="relative flex items-end gap-2">
+          {/* Group @mention Autocomplete Popover */}
+          <AnimatePresence>
+            {mentionMenuOpen && (
+              <motion.div
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 6 }}
+                transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
+                role="listbox"
+                aria-label="Mention group member"
+                data-testid="mention-picker"
+                className="absolute bottom-full left-0 right-0 sm:right-auto sm:w-80 mb-2 z-30 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] shadow-xl overflow-hidden"
+              >
+                <div className="px-3 py-1.5 border-b border-[var(--border-hairline)] flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)]">
+                  <span>Mention member</span>
+                  <span className="font-mono-tabular opacity-80">↑↓ · Enter</span>
+                </div>
+                <div className="max-h-60 overflow-y-auto p-1">
+                  {mentionCandidates.map((cand, idx) => {
+                    const isHighlighted = idx === safeMentionIndex;
+                    return (
+                      <button
+                        key={cand.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isHighlighted}
+                        onMouseEnter={() => setMentionIndex(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectMention(cand.username);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors ${
+                          isHighlighted
+                            ? 'bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                            : 'hover:bg-[var(--bg-surface)] text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {cand.isEveryone ? (
+                          <div className="w-8 h-8 rounded-full bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] flex items-center justify-center shrink-0">
+                            <Users className="w-4 h-4" aria-hidden="true" />
+                          </div>
+                        ) : (
+                          <UserAvatar
+                            name={cand.displayName}
+                            avatarUrl={cand.avatarUrl}
+                            size="sm"
+                            isOnline={cand.isOnline}
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold truncate">{cand.displayName}</p>
+                          <p className="text-[11px] text-[var(--text-muted)] truncate">
+                            @{cand.username}
+                          </p>
+                        </div>
+                        {isHighlighted && (
+                          <span className="text-[10px] font-semibold text-[var(--accent-primary)] shrink-0">
+                            Tag
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
           <input
             ref={fileInputRef}
             type="file"
@@ -604,6 +772,23 @@ export function MessageComposer({
             >
               <Paperclip className="w-[18px] h-[18px]" aria-hidden="true" />
             </button>
+
+            {canMentionMembers && (
+              <button
+                type="button"
+                onClick={handleInsertAtTrigger}
+                aria-label="Mention a group member"
+                title="Mention member (@username)"
+                data-testid="mention-trigger-btn"
+                className={`w-10 h-10 rounded-xl flex items-center justify-center transition-colors ${
+                  mentionMenuOpen
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)]'
+                }`}
+              >
+                <AtSign className="w-[18px] h-[18px]" aria-hidden="true" />
+              </button>
+            )}
 
             <div className="relative">
               <button
@@ -643,15 +828,46 @@ export function MessageComposer({
             rows={1}
             maxLength={4000}
             value={text}
-            onChange={(e) => handleTextChange(e.target.value)}
+            onChange={(e) =>
+              handleTextChange(e.target.value, e.target.selectionStart ?? e.target.value.length)
+            }
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? text.length)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? text.length)}
             onPaste={handlePaste}
             onKeyDown={(e) => {
+              if (mentionMenuOpen) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setMentionIndex(
+                    (i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length
+                  );
+                  return;
+                }
+                if (e.key === 'Enter' || e.key === 'Tab') {
+                  e.preventDefault();
+                  const chosen = mentionCandidates[safeMentionIndex];
+                  if (chosen) handleSelectMention(chosen.username);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  if (activeMentionTrigger) {
+                    setDismissedMentionAt(activeMentionTrigger.startIndex);
+                  }
+                  return;
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 void handleSubmit();
               }
             }}
-            placeholder="Write a message…"
+            placeholder={isGroup ? 'Write a message… Type @ to mention' : 'Write a message…'}
             aria-label="Message input"
             className="flex-1 min-h-[42px] max-h-[144px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 focus:border-[var(--accent-primary)] resize-none leading-snug"
           />

@@ -113,6 +113,8 @@ export interface ConversationMemberItem {
   userId: string;
   username: string;
   displayName: string;
+  profileDisplayName?: string;
+  groupNickname?: string | null;
   avatarUrl: string | null;
   bio: string;
   role: MemberRole;

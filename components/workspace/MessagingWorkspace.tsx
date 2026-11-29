@@ -54,6 +54,7 @@ import {
   toggleContact,
   toggleMessageReaction,
   updateConversationPrefs,
+  updateGroupMemberNickname,
 } from '@/lib/firebase/messaging';
 import { copyFirestoreAttachmentToConversation } from '@/lib/firebase/attachments';
 import {
@@ -62,11 +63,13 @@ import {
   DEFAULT_APP_TITLE,
   formatMessageNotificationBody,
   installAudioUnlockListeners,
+  playMentionAlertSound,
   playMessageAlertSound,
   shouldShowBackgroundNotification,
   showDesktopNotification,
   unlockAlertAudio,
 } from '@/lib/messaging/alerts';
+import { doesMessageMentionUser } from '@/lib/messaging/mentions';
 import {
   buildStableConversationIdsKey,
   getLatestIncomingMessageId,
@@ -133,6 +136,7 @@ export function MessagingWorkspace({
   const [activeGroupConvId, setActiveGroupConvId] = useState<string | null>(null);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [openNicknameOnInfo, setOpenNicknameOnInfo] = useState(false);
 
   const [platformConfig, setPlatformConfig] = useState<AdminPlatformConfig>(
     DEFAULT_PLATFORM_CONFIG
@@ -177,9 +181,21 @@ export function MessagingWorkspace({
   const lastSeenMsgIdByConvRef = useRef<Map<string, string>>(new Map());
   const lastMarkedReadMsgIdByConvRef = useRef<Map<string, string>>(new Map());
   const lastMarkedDeliveredMsgIdByConvRef = useRef<Map<string, string>>(new Map());
+  const playedMentionSoundIdsRef = useRef<Set<string>>(new Set());
   const callSignalUnsubsRef = useRef<Map<string, () => void>>(new Map());
   const initialConvSyncDoneRef = useRef(false);
   const pendingSelectConvRef = useRef<{ id: string; type: 'direct' | 'group' } | null>(null);
+
+  const triggerMentionSoundOnce = useCallback((msgId: string) => {
+    if (!msgId || playedMentionSoundIdsRef.current.has(msgId)) return false;
+    playedMentionSoundIdsRef.current.add(msgId);
+    if (playedMentionSoundIdsRef.current.size > 200) {
+      const oldest = playedMentionSoundIdsRef.current.values().next().value;
+      if (oldest) playedMentionSoundIdsRef.current.delete(oldest);
+    }
+    playMentionAlertSound();
+    return true;
+  }, []);
 
   // WebRTC call state (FIFO signal queue so batched ICE candidates are never dropped)
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
@@ -536,6 +552,19 @@ export function MessagingWorkspace({
               typeof document === 'undefined' || document.hasFocus();
             const isAwayFromTab = !isTabVisible || !isWindowFocused;
             const isActiveChat = activeConvRef.current === c.id;
+            const s = settingsRef.current;
+
+            const isMentionedInGroup =
+              c.type === 'group' &&
+              !c.isMuted &&
+              lm.messageType !== 'system' &&
+              !lm.deletedAt &&
+              doesMessageMentionUser(lm.body, userRef.current.username);
+
+            let playedMentionForMsg = false;
+            if (isMentionedInGroup && s.notificationPreferences.sound) {
+              playedMentionForMsg = triggerMentionSoundOnce(lm.id);
+            }
 
             if (
               shouldShowBackgroundNotification({
@@ -545,9 +574,12 @@ export function MessagingWorkspace({
                 isMuted: c.isMuted,
               })
             ) {
-              const s = settingsRef.current;
               const notifTitle =
-                c.type === 'group' ? `${lm.senderName} in ${c.title}` : lm.senderName;
+                c.type === 'group'
+                  ? isMentionedInGroup
+                    ? `${lm.senderName} mentioned you in ${c.title}`
+                    : `${lm.senderName} in ${c.title}`
+                  : lm.senderName;
               const notifBody = formatMessageNotificationBody({
                 messageType: lm.messageType,
                 body: lm.body,
@@ -555,7 +587,13 @@ export function MessagingWorkspace({
               });
 
               if (s.notificationPreferences.sound) {
-                playMessageAlertSound();
+                if (isMentionedInGroup) {
+                  if (!playedMentionForMsg) {
+                    triggerMentionSoundOnce(lm.id);
+                  }
+                } else {
+                  playMessageAlertSound();
+                }
               }
 
               if (s.notificationPreferences.inApp) {
@@ -603,7 +641,7 @@ export function MessagingWorkspace({
       unsubBlocks();
       unsubConvs();
     };
-  }, [user.id, pushToast]);
+  }, [user.id, pushToast, triggerMentionSoundOnce]);
 
   // Auto-add peers from existing conversations where messages have been exchanged
   useEffect(() => {
@@ -627,6 +665,9 @@ export function MessagingWorkspace({
   useEffect(() => {
     if (!activeConvId) return;
 
+    let activeMsgsInitialized = false;
+    const seenActiveMsgIds = new Set<string>();
+
     const unsubMsgs = subscribeConversationMessages(
       activeConvId,
       user.id,
@@ -635,6 +676,34 @@ export function MessagingWorkspace({
       (msgs, hasMore) => {
         setMessagesByConv((prev) => ({ ...prev, [activeConvId]: msgs }));
         setHasMoreByConv((prev) => ({ ...prev, [activeConvId]: hasMore }));
+
+        if (!activeMsgsInitialized) {
+          for (const m of msgs) seenActiveMsgIds.add(m.id);
+          activeMsgsInitialized = true;
+        } else {
+          const activeConvMeta = conversationsRef.current.find((c) => c.id === activeConvId);
+          if (
+            activeConvMeta &&
+            activeConvMeta.type === 'group' &&
+            !activeConvMeta.isMuted &&
+            settingsRef.current.notificationPreferences.sound
+          ) {
+            for (const m of msgs) {
+              if (seenActiveMsgIds.has(m.id)) continue;
+              seenActiveMsgIds.add(m.id);
+              if (
+                m.senderId !== user.id &&
+                m.messageType !== 'system' &&
+                !m.deletedAt &&
+                doesMessageMentionUser(m.body, userRef.current.username)
+              ) {
+                triggerMentionSoundOnce(m.id);
+              }
+            }
+          } else {
+            for (const m of msgs) seenActiveMsgIds.add(m.id);
+          }
+        }
 
         // Guarded read receipt: ONLY write once per newly received incoming message ID
         const latestIncomingId = getLatestIncomingMessageId(msgs, user.id);
@@ -694,7 +763,7 @@ export function MessagingWorkspace({
       unsubTyping();
       document.removeEventListener('visibilitychange', handleReturnVisible);
     };
-  }, [activeConvId, activeClearedBefore, activeLimit, user.id]);
+  }, [activeConvId, activeClearedBefore, activeLimit, user.id, triggerMentionSoundOnce]);
 
   // Incrementally maintain persistent WebRTC call listeners across ALL user conversations
   // (sorted key ensures sidebar reordering NEVER tears down call listeners)
@@ -847,6 +916,14 @@ export function MessagingWorkspace({
     setIncomingCallSignals((prev) => prev.filter((item) => !idSet.has(item.id)));
   }, []);
 
+  const myEffectiveNameInActiveChat = useMemo(() => {
+    if (activeConversation?.type === 'group') {
+      const myMember = activeConversation.members.find((m) => m.userId === user.id);
+      if (myMember?.groupNickname) return myMember.groupNickname;
+    }
+    return user.displayName;
+  }, [activeConversation, user.id, user.displayName]);
+
   const activeMessages = useMemo(() => {
     if (!activeConvId) return [];
     const base = messagesByConv[activeConvId] ?? [];
@@ -854,9 +931,12 @@ export function MessagingWorkspace({
     const failed = failedMessagesByConv[activeConvId] ?? [];
     const combined = mergeMessagesWithOptimistic(base, optimistic, failed);
 
-    // Overlay live member profiles (and our own latest profile) so avatar/name changes reflect immediately
+    // Overlay live member profiles (and per-group nicknames) so name/avatar updates reflect immediately
     const liveMemberById = new Map<string, { displayName: string; avatarUrl: string | null }>();
-    liveMemberById.set(user.id, { displayName: user.displayName, avatarUrl: user.avatarUrl });
+    liveMemberById.set(user.id, {
+      displayName: myEffectiveNameInActiveChat,
+      avatarUrl: user.avatarUrl,
+    });
     if (activeConversation) {
       for (const m of activeConversation.members) {
         if (m.userId !== user.id) {
@@ -898,7 +978,7 @@ export function MessagingWorkspace({
     activeConvId,
     activeConversation,
     user.id,
-    user.displayName,
+    myEffectiveNameInActiveChat,
     user.avatarUrl,
     inChatSearch,
   ]);
@@ -956,11 +1036,18 @@ export function MessagingWorkspace({
       [convId]: (prev[convId] ?? []).filter((m) => m.clientMessageId !== clientMessageId),
     }));
 
+    const targetConvForSend = conversationsRef.current.find((c) => c.id === convId);
+    const effectiveSenderName =
+      targetConvForSend?.type === 'group'
+        ? targetConvForSend.members.find((m) => m.userId === user.id)?.groupNickname ||
+          user.displayName
+        : user.displayName;
+
     const optimisticMsg: MessageItem = {
       id: `opt-${clientMessageId}`,
       conversationId: convId,
       senderId: user.id,
-      senderName: user.displayName,
+      senderName: effectiveSenderName,
       senderUsername: user.username,
       senderAvatarUrl: user.avatarUrl,
       clientMessageId,
@@ -999,6 +1086,7 @@ export function MessagingWorkspace({
         body: payload.body,
         replyTo: currentReply,
         attachments: payload.attachments,
+        senderNameOverride: effectiveSenderName,
       });
       setOptimisticMessagesByConv((prev) => ({
         ...prev,
@@ -1075,6 +1163,12 @@ export function MessagingWorkspace({
                   )
                 )
               : [];
+          const targetConv = conversationsRef.current.find((c) => c.id === targetCid);
+          const forwardSenderName =
+            targetConv?.type === 'group'
+              ? targetConv.members.find((m) => m.userId === user.id)?.groupNickname ||
+                user.displayName
+              : user.displayName;
           return sendMessage(targetCid, user, {
             clientMessageId: crypto.randomUUID(),
             messageType: msg.messageType,
@@ -1082,6 +1176,7 @@ export function MessagingWorkspace({
             replyTo: null,
             attachments: clonedAttachments,
             forwardedFromId: msg.id,
+            senderNameOverride: forwardSenderName,
           });
         })
       );
@@ -1304,6 +1399,7 @@ export function MessagingWorkspace({
                   navTab={effectiveTab}
                   typingByConversation={typingUsersByConv}
                   currentUserId={user.id}
+                  currentUsername={user.username}
                   onOpenNewDirect={() => setNewDirectOpen(true)}
                   onOpenNewGroup={handleOpenNewGroup}
                   connectionStatus={connectionStatus}
@@ -1322,11 +1418,22 @@ export function MessagingWorkspace({
                   conversation={activeConversation}
                   typingUsers={typingUsersByConv[activeConversation.id] ?? []}
                   onBackMobile={() => setMobileChatOpen(false)}
-                  onToggleInfo={() => setInfoOpen((v) => !v)}
+                  onToggleInfo={() => {
+                    setOpenNicknameOnInfo(false);
+                    setInfoOpen((v) => !v);
+                  }}
                   infoOpen={infoOpen}
                   searchQuery={inChatSearch}
                   onSearchChange={setInChatSearch}
                   callDisabled={Boolean(activeCall)}
+                  onEditMyGroupName={
+                    activeConversation.type === 'group'
+                      ? () => {
+                          setOpenNicknameOnInfo(true);
+                          setInfoOpen(true);
+                        }
+                      : undefined
+                  }
                   onStartCall={() => {
                     unlockAlertAudio();
                     if (!activeConversation.peerUser) return;
@@ -1395,6 +1502,7 @@ export function MessagingWorkspace({
                   messages={activeMessages}
                   members={activeConversation.members}
                   currentUserId={user.id}
+                  currentUsername={user.username}
                   isGroup={activeConversation.type === 'group'}
                   lastReadAt={activeConversation.lastReadAt}
                   hasMore={Boolean(hasMoreByConv[activeConversation.id])}
@@ -1442,6 +1550,8 @@ export function MessagingWorkspace({
                   key={`${activeConversation.id}:${editingMessage?.id ?? 'compose'}`}
                   conversationId={activeConversation.id}
                   userId={user.id}
+                  isGroup={activeConversation.type === 'group'}
+                  members={activeConversation.members}
                   replyTo={replyTo}
                   editingMessage={editingMessage}
                   isBlocked={Boolean(activeConversation.peerUser?.isBlocked)}
@@ -1450,7 +1560,12 @@ export function MessagingWorkspace({
                   onSendMessage={handleSendMessage}
                   onSaveEdit={handleSaveEdit}
                   onTypingSignal={(isTyping) => {
-                    void setTypingIndicator(activeConversation.id, user, isTyping);
+                    void setTypingIndicator(
+                      activeConversation.id,
+                      user,
+                      isTyping,
+                      myEffectiveNameInActiveChat
+                    );
                   }}
                   onNotifyError={(msg) => pushToast({ title: msg, tone: 'error' })}
                 />
@@ -1513,10 +1628,16 @@ export function MessagingWorkspace({
           <AnimatePresence>
             {infoOpen && activeConversation && (
               <InfoDrawer
+                key={`${activeConversation.id}:${openNicknameOnInfo ? 'nick' : 'view'}`}
                 conversation={activeConversation}
                 messages={activeMessages}
                 currentUserId={user.id}
-                onClose={() => setInfoOpen(false)}
+                currentUserProfileName={user.displayName}
+                initialEditNickname={openNicknameOnInfo}
+                onClose={() => {
+                  setInfoOpen(false);
+                  setOpenNicknameOnInfo(false);
+                }}
                 onToggleMute={() =>
                   patchConversation(activeConversation.id, {
                     isMuted: !activeConversation.isMuted,
@@ -1562,6 +1683,7 @@ export function MessagingWorkspace({
                     await manageGroupMember(activeConversation.id, payload);
                     if (payload.action === 'remove' && payload.targetUserId === user.id) {
                       setInfoOpen(false);
+                      setOpenNicknameOnInfo(false);
                       setActiveInboxConvId((curr) =>
                         curr === activeConversation.id ? null : curr
                       );
@@ -1585,6 +1707,21 @@ export function MessagingWorkspace({
                     { avatarUrl },
                     avatarUrl ? 'Group photo updated' : 'Group photo removed'
                   );
+                }}
+                onUpdateMyGroupNickname={async (nickname) => {
+                  const saved = await updateGroupMemberNickname(
+                    activeConversation.id,
+                    user.id,
+                    nickname
+                  );
+                  setOpenNicknameOnInfo(false);
+                  pushToast({
+                    title: saved
+                      ? `Group name changed to "${saved}"`
+                      : 'Reset to your profile name',
+                    description: 'Your main profile name was not changed.',
+                    tone: 'success',
+                  });
                 }}
                 onNotifyError={(msg) => pushToast({ title: msg, tone: 'error' })}
               />

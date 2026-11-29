@@ -148,6 +148,43 @@ export function generateMessageChimeWavBytes(): Uint8Array {
 }
 
 /**
+ * Synthesizes a distinct, bright 0.56-second crystalline mention alert
+ * (ascending A5 -> C#6 -> E6 -> A6 bell arpeggio) so tagged group messages
+ * sound unmistakably different from regular messages.
+ */
+export function generateMentionChimeWavBytes(): Uint8Array {
+  const durationSec = 0.56;
+  const totalSamples = Math.floor(SAMPLE_RATE * durationSec);
+  const samples = new Float32Array(totalSamples);
+
+  const notes = [
+    { start: 0.0, end: 0.14, freq: 880.0 }, // A5
+    { start: 0.085, end: 0.24, freq: 1108.73 }, // C#6
+    { start: 0.17, end: 0.34, freq: 1318.51 }, // E6
+    { start: 0.255, end: 0.55, freq: 1760.0 }, // A6 sparkle finish
+  ];
+
+  for (const note of notes) {
+    const startIdx = Math.floor(note.start * SAMPLE_RATE);
+    const endIdx = Math.min(totalSamples, Math.floor(note.end * SAMPLE_RATE));
+    const attack = Math.max(1, Math.floor(0.006 * SAMPLE_RATE));
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const local = i - startIdx;
+      const t = local / SAMPLE_RATE;
+      const attackEnv = local < attack ? local / attack : 1;
+      const decayEnv = Math.exp(-t * 10.5);
+      const wave =
+        0.65 * Math.sin(2 * Math.PI * note.freq * t) +
+        0.25 * Math.sin(2 * Math.PI * note.freq * 2 * t) +
+        0.1 * Math.sin(2 * Math.PI * note.freq * 3 * t);
+      samples[i] = Math.max(-0.95, Math.min(0.95, samples[i] + wave * attackEnv * decayEnv * 0.55));
+    }
+  }
+
+  return encodeMonoPcm16Wav(samples, SAMPLE_RATE);
+}
+
+/**
  * Synthesizes a recognizable 1.65-second telecom line-busy tone
  * (three crisp 480Hz + 620Hz dual-tone pulses).
  */
@@ -315,13 +352,17 @@ let sharedAudioCtx: AudioContext | null = null;
 let incomingRingUrl: string | null = null;
 let ringbackUrl: string | null = null;
 let messageChimeUrl: string | null = null;
+let mentionChimeUrl: string | null = null;
 let busyToneUrl: string | null = null;
 let unlockedRingAudio: HTMLAudioElement | null = null;
 let unlockedChimeAudio: HTMLAudioElement | null = null;
+let unlockedMentionAudio: HTMLAudioElement | null = null;
 let audioUnlockInstalled = false;
 let audioUnlocked = false;
 
-function getOrCreateBlobUrl(kind: 'incoming' | 'ringback' | 'chime' | 'busy'): string | null {
+function getOrCreateBlobUrl(
+  kind: 'incoming' | 'ringback' | 'chime' | 'mention' | 'busy'
+): string | null {
   if (typeof window === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
     return null;
   }
@@ -348,6 +389,14 @@ function getOrCreateBlobUrl(kind: 'incoming' | 'ringback' | 'chime' | 'busy'): s
       busyToneUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
     }
     return busyToneUrl;
+  }
+  if (kind === 'mention') {
+    if (!mentionChimeUrl) {
+      const bytes = generateMentionChimeWavBytes();
+      const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      mentionChimeUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+    }
+    return mentionChimeUrl;
   }
   if (!messageChimeUrl) {
     const bytes = generateMessageChimeWavBytes();
@@ -414,6 +463,25 @@ export function unlockAlertAudio(): void {
       el.preload = 'auto';
       el.muted = true;
       unlockedChimeAudio = el;
+      const p = el.play();
+      if (p) {
+        p.then(() => {
+          el.pause();
+          el.currentTime = 0;
+          el.muted = false;
+        }).catch(() => {
+          el.muted = false;
+          audioUnlocked = false;
+        });
+      }
+    }
+
+    const mentionSrc = getOrCreateBlobUrl('mention');
+    if (mentionSrc && !unlockedMentionAudio) {
+      const el = new Audio(mentionSrc);
+      el.preload = 'auto';
+      el.muted = true;
+      unlockedMentionAudio = el;
       const p = el.play();
       if (p) {
         p.then(() => {
@@ -500,6 +568,61 @@ export function playMessageAlertSound(): void {
     }
   }
   playChimeViaWebAudio();
+}
+
+function playMentionChimeViaWebAudio(): void {
+  const ctx = getSharedAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    void ctx.resume().catch(() => undefined);
+  }
+  try {
+    const base = ctx.currentTime;
+    const steps = [
+      { offset: 0.0, freq: 880.0, dur: 0.14 },
+      { offset: 0.085, freq: 1108.73, dur: 0.15 },
+      { offset: 0.17, freq: 1318.51, dur: 0.17 },
+      { offset: 0.255, freq: 1760.0, dur: 0.28 },
+    ];
+    for (const step of steps) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(step.freq, base + step.offset);
+      gain.gain.setValueAtTime(0.0001, base + step.offset);
+      gain.gain.exponentialRampToValueAtTime(0.15, base + step.offset + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, base + step.offset + step.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(base + step.offset);
+      osc.stop(base + step.offset + step.dur + 0.01);
+    }
+  } catch {
+    // Ignore audio context errors
+  }
+}
+
+/**
+ * Plays a distinct crystalline ascending bell arpeggio when the user is
+ * explicitly tagged (`@username` or `@everyone`) in a group message.
+ */
+export function playMentionAlertSound(): void {
+  if (typeof window === 'undefined') return;
+  const mentionSrc = getOrCreateBlobUrl('mention');
+  if (mentionSrc) {
+    const el = unlockedMentionAudio ?? new Audio(mentionSrc);
+    el.muted = false;
+    el.volume = 0.85;
+    el.currentTime = 0;
+    const playPromise = el.play();
+    if (playPromise) {
+      playPromise.catch(() => {
+        playMentionChimeViaWebAudio();
+      });
+      return;
+    }
+  }
+  playMentionChimeViaWebAudio();
 }
 
 /**

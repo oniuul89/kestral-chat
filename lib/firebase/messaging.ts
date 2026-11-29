@@ -29,6 +29,11 @@ import {
   isSafeAvatarUrl,
   MESSAGE_AVATAR_URL_MAX,
 } from '@/lib/messaging/avatar';
+import {
+  resolveMemberDisplayName,
+  validateGroupNickname,
+  type GroupNicknameMemberLike,
+} from '@/lib/messaging/group-nickname';
 import type {
   AttachmentItem,
   ConversationMemberItem,
@@ -1042,14 +1047,35 @@ export function subscribeUserConversations(
       const conv = convDocs.get(cid);
       if (!conv) continue;
       const rawMembers = memberDocs.get(cid) ?? [];
+      const type = (idx.type as 'direct' | 'group') || (conv.type as 'direct' | 'group') || 'direct';
       const members: ConversationMemberItem[] = rawMembers.map((m) => {
         const liveRaw = peerProfiles.get(m.userId);
-        if (!liveRaw) return m;
+        const groupNickname = type === 'group' ? m.groupNickname ?? null : null;
+        if (!liveRaw) {
+          const profileDisplayName = m.profileDisplayName || m.displayName;
+          return {
+            ...m,
+            profileDisplayName,
+            groupNickname,
+            displayName: resolveMemberDisplayName(
+              { groupNickname, profileDisplayName, displayName: m.displayName },
+              type
+            ),
+          };
+        }
         const showOnline = liveRaw.showOnline !== false;
         const showLastSeen = liveRaw.showLastSeen !== false;
+        const profileDisplayName = String(
+          liveRaw.displayName || m.profileDisplayName || m.displayName
+        );
         return {
           ...m,
-          displayName: String(liveRaw.displayName || m.displayName),
+          profileDisplayName,
+          groupNickname,
+          displayName: resolveMemberDisplayName(
+            { groupNickname, profileDisplayName, displayName: m.displayName },
+            type
+          ),
           username: String(liveRaw.username || m.username),
           avatarUrl: liveRaw.avatarUrl ? String(liveRaw.avatarUrl) : null,
           bio: String(liveRaw.bio || m.bio),
@@ -1058,7 +1084,6 @@ export function subscribeUserConversations(
         };
       });
       const deliveredByMember = memberDeliveredMap.get(cid);
-      const type = (idx.type as 'direct' | 'group') || (conv.type as 'direct' | 'group') || 'direct';
       const peerUserId = String(idx.peerUserId || '');
 
       let peerUser: PublicProfile | null = null;
@@ -1076,7 +1101,7 @@ export function subscribeUserConversations(
           peerUser = {
             id: peerUserId,
             username: memberFallback.username,
-            displayName: memberFallback.displayName,
+            displayName: memberFallback.profileDisplayName || memberFallback.displayName,
             avatarUrl: memberFallback.avatarUrl,
             bio: memberFallback.bio,
             lastSeenAt: memberFallback.lastSeenAt,
@@ -1105,11 +1130,17 @@ export function subscribeUserConversations(
             )
           : ('sent' as const);
 
+      const resolvedLastSenderName =
+        type === 'group' && lastSenderId
+          ? members.find((m) => m.userId === lastSenderId)?.displayName ||
+            String(conv.lastMessageSenderName || 'User')
+          : String(conv.lastMessageSenderName || 'User');
+
       const lastMessage = lastMessageId
         ? {
             id: lastMessageId,
             senderId: lastSenderId,
-            senderName: String(conv.lastMessageSenderName || 'User'),
+            senderName: resolvedLastSenderName,
             messageType: (conv.lastMessageType as MessageType) || 'text',
             body: String(conv.lastMessagePreview || ''),
             createdAt: lastMessageCreatedAt,
@@ -1259,10 +1290,17 @@ export function subscribeUserConversations(
               const peerRaw = peerProfiles.get(d.id);
               const showOnline = peerRaw ? peerRaw.showOnline !== false : true;
               const showLastSeen = peerRaw ? peerRaw.showLastSeen !== false : true;
+              const profileDisplayName = String((peerRaw?.displayName ?? m.displayName) || 'User');
+              const rawGroupNickname =
+                typeof m.groupNickname === 'string' && m.groupNickname.trim()
+                  ? m.groupNickname.trim()
+                  : null;
               return {
                 userId: d.id,
                 username: String((peerRaw?.username ?? m.username) || 'user'),
-                displayName: String((peerRaw?.displayName ?? m.displayName) || 'User'),
+                displayName: rawGroupNickname || profileDisplayName,
+                profileDisplayName,
+                groupNickname: rawGroupNickname,
                 avatarUrl:
                   peerRaw !== undefined
                     ? peerRaw.avatarUrl
@@ -1565,6 +1603,7 @@ export async function sendMessage(
     replyTo: MessageItem | null;
     attachments: AttachmentItem[];
     forwardedFromId?: string | null;
+    senderNameOverride?: string | null;
   }
 ): Promise<string> {
   const messageId = crypto.randomUUID();
@@ -1582,7 +1621,9 @@ export async function sendMessage(
     throw new Error('Message text or attachment is required.');
   }
 
-  const senderName = clampStr(sender.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) || 'User';
+  const senderName =
+    clampStr(payload.senderNameOverride || sender.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) ||
+    'User';
   const senderUsername = clampStr(sender.username, BLUEPRINT_LIMITS.USERNAME_MAX) || 'user';
   const senderAvatarUrl = compactAvatarUrlForMessage(sender.avatarUrl);
 
@@ -1878,14 +1919,181 @@ export async function manageGroupMember(
   }
 
   if (payload.action === 'remove') {
+    let nicknameKeyToRelease = '';
+    try {
+      const existingMemberSnap = await getDoc(memberRef);
+      if (existingMemberSnap.exists()) {
+        const mData = existingMemberSnap.data() as Record<string, unknown>;
+        if (typeof mData.groupNicknameKey === 'string') {
+          nicknameKeyToRelease = mData.groupNicknameKey.trim();
+        }
+      }
+    } catch {
+      // Best-effort lookup so removal proceeds smoothly
+    }
+
     const batch = writeBatch(db);
     batch.delete(memberRef);
     batch.delete(indexRef);
+    if (nicknameKeyToRelease) {
+      batch.delete(doc(db, 'conversations', conversationId, 'nicknames', nicknameKeyToRelease));
+    }
     try {
       await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, memberRef.path);
     }
+  }
+}
+
+/**
+ * Sets or resets the current user's custom display name inside a specific group.
+ * Enforces group-wide uniqueness both against active member names and via an atomic
+ * Firestore transaction on `conversations/{cid}/nicknames/{nicknameKey}`, while
+ * keeping `/users/{uid}` (the user's global profile) completely untouched.
+ */
+export async function updateGroupMemberNickname(
+  conversationId: string,
+  userId: string,
+  nextNicknameRaw: string
+): Promise<string | null> {
+  if (!auth.currentUser || auth.currentUser.uid !== userId) {
+    throw new Error('You can only change your own group name.');
+  }
+
+  const convRef = doc(db, 'conversations', conversationId);
+  const convSnap = await getDoc(convRef);
+  if (!convSnap.exists() || convSnap.data()?.type !== 'group') {
+    throw new Error('Custom nicknames are only available inside group chats.');
+  }
+
+  const membersSnap = await getDocs(collection(db, 'conversations', conversationId, 'members'));
+  const memberChecks: GroupNicknameMemberLike[] = await Promise.all(
+    membersSnap.docs.map(async (d) => {
+      const data = d.data() as Record<string, unknown>;
+      const custom =
+        typeof data.groupNickname === 'string' && data.groupNickname.trim()
+          ? data.groupNickname.trim()
+          : null;
+      let profileName = String(data.displayName || 'User');
+      if (d.id !== userId && !custom) {
+        try {
+          const userSnap = await getDoc(doc(db, 'users', d.id));
+          if (userSnap.exists()) {
+            const uData = userSnap.data() as Record<string, unknown>;
+            if (typeof uData.displayName === 'string' && uData.displayName.trim()) {
+              profileName = uData.displayName.trim();
+            }
+          }
+        } catch {
+          // Fall back to member snapshot displayName
+        }
+      }
+      return {
+        userId: d.id,
+        displayName: custom || profileName,
+        profileDisplayName: profileName,
+        groupNickname: custom,
+      };
+    })
+  );
+
+  const validation = validateGroupNickname(nextNicknameRaw, memberChecks, userId);
+  if (!validation.valid) {
+    throw new Error(validation.error);
+  }
+
+  const memberRef = doc(db, 'conversations', conversationId, 'members', userId);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const memberSnap = await tx.get(memberRef);
+      if (!memberSnap.exists()) {
+        throw new Error('You are no longer a member of this group.');
+      }
+      const memberData = memberSnap.data() as Record<string, unknown>;
+      const oldKey =
+        typeof memberData.groupNicknameKey === 'string' ? memberData.groupNicknameKey.trim() : '';
+
+      const oldClaimRef = oldKey
+        ? doc(db, 'conversations', conversationId, 'nicknames', oldKey)
+        : null;
+      const newKey = validation.isClear ? '' : validation.docId;
+      const newClaimRef = newKey
+        ? doc(db, 'conversations', conversationId, 'nicknames', newKey)
+        : null;
+
+      // Firestore transactions require all reads before any writes
+      const oldClaimSnap = oldClaimRef ? await tx.get(oldClaimRef) : null;
+      const newClaimSnap =
+        newClaimRef && newKey !== oldKey
+          ? await tx.get(newClaimRef)
+          : newKey && newKey === oldKey
+            ? oldClaimSnap
+            : null;
+
+      if (validation.isClear) {
+        if (oldClaimRef && oldClaimSnap?.exists() && oldClaimSnap.data()?.userId === userId) {
+          tx.delete(oldClaimRef);
+        }
+        tx.update(memberRef, {
+          groupNickname: '',
+          groupNicknameKey: '',
+        });
+        return null;
+      }
+
+      if (newClaimSnap?.exists() && newClaimSnap.data()?.userId !== userId) {
+        throw new Error(
+          'This name is already used by another member in this group. Choose a unique name.'
+        );
+      }
+
+      if (
+        oldClaimRef &&
+        oldKey !== newKey &&
+        oldClaimSnap?.exists() &&
+        oldClaimSnap.data()?.userId === userId
+      ) {
+        tx.delete(oldClaimRef);
+      }
+
+      if (newClaimRef) {
+        tx.set(newClaimRef, {
+          conversationId,
+          userId,
+          nickname: validation.normalized,
+          nicknameKey: newKey,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.update(memberRef, {
+        groupNickname: validation.normalized,
+        groupNicknameKey: newKey,
+      });
+
+      return validation.normalized;
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('already used') ||
+        error.message.includes('no longer a member') ||
+        error.message.includes('unique name'))
+    ) {
+      throw error;
+    }
+    const errCode =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: string }).code)
+        : '';
+    if (errCode === 'permission-denied') {
+      throw new Error(
+        'This name is already reserved by another member in this group. Choose a unique name.'
+      );
+    }
+    handleFirestoreError(error, OperationType.UPDATE, memberRef.path);
   }
 }
 
@@ -1921,14 +2129,17 @@ export function subscribeTypingIndicators(
 export async function setTypingIndicator(
   conversationId: string,
   user: UserProfile,
-  isTyping: boolean
+  isTyping: boolean,
+  displayNameOverride?: string | null
 ): Promise<void> {
   if (!auth.currentUser || auth.currentUser.uid !== user.id) return;
   const ref = doc(db, 'conversations', conversationId, 'typing', user.id);
   try {
     await setDoc(ref, {
       userId: user.id,
-      displayName: clampStr(user.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) || 'User',
+      displayName:
+        clampStr(displayNameOverride || user.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX) ||
+        'User',
       isTyping,
       updatedAt: serverTimestamp(),
     });

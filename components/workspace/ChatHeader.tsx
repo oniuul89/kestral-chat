@@ -10,6 +10,7 @@ import {
   MailOpen,
   MoreVertical,
   PanelRight,
+  Pencil,
   Phone,
   Pin,
   Search,
@@ -33,6 +34,7 @@ interface ChatHeaderProps {
   onToggleMute: () => void;
   onMarkUnread: () => void;
   onClearHistory: () => void;
+  onEditMyGroupName?: () => void;
 }
 
 export function ChatHeader({
@@ -49,6 +51,7 @@ export function ChatHeader({
   onToggleMute,
   onMarkUnread,
   onClearHistory,
+  onEditMyGroupName,
 }: ChatHeaderProps) {
   const [searchOpen, setSearchOpen] = useState(false);
 
@@ -180,6 +183,15 @@ export function ChatHeader({
                 sideOffset={6}
                 className="z-50 min-w-[196px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 shadow-lg text-sm"
               >
+                {conversation.type === 'group' && onEditMyGroupName && (
+                  <DropdownMenu.Item
+                    onSelect={onEditMyGroupName}
+                    className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-[var(--text-primary)] hover:bg-[var(--bg-surface)] outline-none cursor-pointer"
+                  >
+                    <Pencil className="w-4 h-4 text-[var(--text-secondary)]" aria-hidden="true" />
+                    <span>My group name</span>
+                  </DropdownMenu.Item>
+                )}
                 <DropdownMenu.Item
                   onSelect={onTogglePin}
                   className="flex items-center gap-2.5 px-3 py-2 rounded-lg text-[var(--text-primary)] hover:bg-[var(--bg-surface)] outline-none cursor-pointer"

@@ -64,5 +64,13 @@ test('firestore.rules validates admin retention policy with keepRecentDays < cyc
   assert.match(rulesSource, /docId\s*==\s*'retention'\s*&&\s*isValidAdminRetentionConfig\(incoming\(\)\)/);
 });
 
+test('firestore.rules secures per-group unique nicknames isolated to group conversations and self-ownership', () => {
+  assert.match(rulesSource, /function\s+isValidGroupNicknameClaim\(data,\s*conversationId,\s*nicknameKey\)/);
+  assert.match(rulesSource, /match\s+\/nicknames\/\{nicknameKey\}/);
+  assert.match(rulesSource, /'groupNickname',\s*'groupNicknameKey'/);
+  assert.match(rulesSource, /existing\(\)\.userId\s*==\s*request\.auth\.uid/);
+});
+
+
 
 

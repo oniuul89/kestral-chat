@@ -7,6 +7,7 @@ import {
   DEFAULT_APP_TITLE,
   formatMessageNotificationBody,
   generateBusyToneWavBytes,
+  generateMentionChimeWavBytes,
   generateMessageChimeWavBytes,
   generateRingbackWavBytes,
   generateRingtoneWavBytes,
@@ -40,11 +41,15 @@ function assertValidWav(bytes: Uint8Array, minDurationSamples: number): void {
   assert.ok(peak > 1000, `Expected audible WAV peak > 1000, got ${peak}`);
 }
 
-test('synthesized ringtone, ringback, busy tone, and message chime produce valid audible 16-bit PCM WAV buffers', () => {
+test('synthesized ringtone, ringback, busy tone, message chime, and mention chime produce valid audible 16-bit PCM WAV buffers', () => {
   assertValidWav(generateRingtoneWavBytes(), 22050 * 2);
   assertValidWav(generateRingbackWavBytes(), 22050 * 2);
   assertValidWav(generateBusyToneWavBytes(), 22050 * 1.5);
-  assertValidWav(generateMessageChimeWavBytes(), 22050 * 0.2);
+  const regularChime = generateMessageChimeWavBytes();
+  const mentionChime = generateMentionChimeWavBytes();
+  assertValidWav(regularChime, 22050 * 0.2);
+  assertValidWav(mentionChime, 22050 * 0.45);
+  assert.notEqual(mentionChime.byteLength, regularChime.byteLength);
 });
 
 test('formatMessageNotificationBody handles previews, attachment types, and privacy mode', () => {

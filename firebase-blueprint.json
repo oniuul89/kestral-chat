@@ -351,6 +351,14 @@
         "lastReadAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "groupNickname": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "groupNicknameKey": {
+          "type": "string",
+          "maxLength": 128
         }
       },
       "required": [
@@ -362,6 +370,38 @@
         "role",
         "joinedAt"
       ]
+    },
+    "GroupNicknameClaim": {
+      "title": "GroupNicknameClaim",
+      "description": "Atomic per-group unique nickname reservation owned by a conversation member (isolated from global user profile).",
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "nicknameKey": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["conversationId", "userId", "nickname", "nicknameKey", "updatedAt"]
     },
     "Message": {
       "title": "Message",
@@ -881,7 +921,11 @@
     },
     "/conversations/{conversationId}/members/{memberId}": {
       "schema": { "$ref": "#/entities/ConversationMember" },
-      "description": "Authoritative conversation membership, role, and delivery/read watermarks."
+      "description": "Authoritative conversation membership, role, per-group nickname, and delivery/read watermarks."
+    },
+    "/conversations/{conversationId}/nicknames/{nicknameKey}": {
+      "schema": { "$ref": "#/entities/GroupNicknameClaim" },
+      "description": "Per-group unique nickname claim guaranteeing no two members share the same group nickname."
     },
     "/conversations/{conversationId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/Message" },

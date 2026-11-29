@@ -32,6 +32,10 @@ import {
   formatMessageTime,
 } from '@/lib/messaging/formatters';
 import { canDeleteMessage, canEditMessage } from '@/lib/security/permissions';
+import {
+  doesMessageMentionUser,
+  parseMessageTextSegments,
+} from '@/lib/messaging/mentions';
 import { useAttachmentUrl } from '@/hooks/useAttachmentUrl';
 import { triggerAttachmentDownload } from '@/lib/firebase/attachments';
 import type { AttachmentItem, ConversationMemberItem, MessageItem } from '@/types/messaging';
@@ -43,6 +47,7 @@ interface MessageListProps {
   messages: MessageItem[];
   members?: ConversationMemberItem[];
   currentUserId: string;
+  currentUsername?: string;
   isGroup: boolean;
   lastReadAt: string | null;
   hasMore: boolean;
@@ -338,6 +343,7 @@ export function MessageList({
   messages,
   members,
   currentUserId,
+  currentUsername,
   isGroup,
   lastReadAt,
   hasMore,
@@ -369,6 +375,14 @@ export function MessageList({
       map.set(m.userId, m);
     }
     return map;
+  }, [members]);
+
+  const knownUsernames = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of members ?? []) {
+      if (m.username) set.add(m.username.toLowerCase());
+    }
+    return set;
   }, [members]);
 
   const timeline = useMemo(
@@ -520,6 +534,8 @@ export function MessageList({
 
             const isOwn = msg.senderId === currentUserId;
             const isDeleted = Boolean(msg.deletedAt);
+            const isMentioningMe =
+              isGroup && !isOwn && !isDeleted && doesMessageMentionUser(msg.body, currentUsername);
             const liveMember = memberById.get(msg.senderId);
             const resolvedSenderName = liveMember?.displayName || msg.senderName;
             const resolvedSenderAvatar = liveMember ? liveMember.avatarUrl : msg.senderAvatarUrl;
@@ -570,12 +586,15 @@ export function MessageList({
                   <div className={`flex items-center gap-1.5 max-w-full min-w-0 ${isOwn ? 'flex-row-reverse' : 'flex-row'}`}>
                     {/* Bubble */}
                     <div
+                      data-mentioned-me={isMentioningMe ? 'true' : undefined}
                       className={`relative min-w-0 max-w-full px-3.5 py-2 text-[14.5px] leading-[1.48] break-words ${bubbleRadius} ${
                         isDeleted
                           ? 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)] italic'
                           : isOwn
                             ? 'bg-[var(--accent-primary)] text-white shadow-xs'
-                            : 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
+                            : isMentioningMe
+                              ? 'bg-[var(--accent-soft)] text-[var(--text-primary)] border border-[var(--accent-primary)]/45 ring-1 ring-[var(--accent-primary)]/20'
+                              : 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
                       }`}
                     >
                       {msg.forwardedFromId && !isDeleted && (
@@ -647,7 +666,32 @@ export function MessageList({
                           )}
 
                           {msg.body && (
-                            <p className="whitespace-pre-wrap">{msg.body}</p>
+                            <p className="whitespace-pre-wrap">
+                              {isGroup
+                                ? parseMessageTextSegments(
+                                    msg.body,
+                                    knownUsernames,
+                                    currentUsername
+                                  ).map((seg, idx) =>
+                                    seg.type === 'mention' ? (
+                                      <span
+                                        key={`${idx}-${seg.username}`}
+                                        className={`inline-block font-semibold rounded px-1 py-0.5 leading-tight ${
+                                          isOwn
+                                            ? 'bg-white/20 text-white'
+                                            : seg.isSelf
+                                              ? 'bg-[var(--accent-primary)] text-white'
+                                              : 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                                        }`}
+                                      >
+                                        {seg.value}
+                                      </span>
+                                    ) : (
+                                      <React.Fragment key={idx}>{seg.value}</React.Fragment>
+                                    )
+                                  )
+                                : msg.body}
+                            </p>
                           )}
                         </>
                       )}
