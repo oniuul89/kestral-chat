@@ -26,7 +26,15 @@ import {
   isPendingRedirectFresh,
   shouldFallbackToRedirectAuth,
 } from '@/lib/firebase/auth-helpers';
-import { bootstrapUserProfile, updatePresence } from '@/lib/firebase/messaging';
+import {
+  bootstrapUserProfile,
+  clearReadOptimizationCaches,
+  updatePresence,
+} from '@/lib/firebase/messaging';
+import {
+  DEFAULT_PRESENCE_HEARTBEAT_MS,
+  shouldRunPresenceUpdate,
+} from '@/lib/firebase/read-optimization';
 import { isPlatformAdminUser } from '@/lib/admin/analytics';
 import { isRunningInIframe } from '@/lib/messaging/alerts';
 import type { UserProfile, UserSettings } from '@/types/messaging';
@@ -262,22 +270,47 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   }, [syncProfileForUser]);
 
   // Online presence heartbeat & visibility tracking (verified accounts only)
+  // Throttled to 5-minute heartbeats + 15s tab-switch debounce to avoid read/write amplification.
   useEffect(() => {
     if (!firebaseUser || !firebaseUser.emailVerified) return;
     const uid = firebaseUser.uid;
+    let lastWrittenAtMs = Date.now();
+    let lastOnlineState: boolean | null = true;
+
+    const triggerPresence = (
+      reason: 'heartbeat' | 'visibility' | 'unload',
+      nextOnlineState: boolean
+    ) => {
+      const nowMs = Date.now();
+      const isVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      if (
+        !shouldRunPresenceUpdate({
+          reason,
+          isVisible,
+          nextOnlineState,
+          lastOnlineState,
+          lastWrittenAtMs,
+          nowMs,
+        })
+      ) {
+        return;
+      }
+      lastWrittenAtMs = nowMs;
+      lastOnlineState = nextOnlineState;
+      void updatePresence(uid, nextOnlineState);
+    };
 
     const handleVisibility = () => {
-      void updatePresence(uid, document.visibilityState === 'visible');
+      triggerPresence('visibility', document.visibilityState === 'visible');
     };
     const handleUnload = () => {
-      void updatePresence(uid, false);
+      triggerPresence('unload', false);
     };
 
     const heartbeat = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void updatePresence(uid, true);
-      }
-    }, 45_000);
+      triggerPresence('heartbeat', true);
+    }, DEFAULT_PRESENCE_HEARTBEAT_MS);
 
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('beforeunload', handleUnload);
@@ -468,6 +501,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       }
       await firebaseSignOut(auth);
     } finally {
+      clearReadOptimizationCaches();
       setFirebaseUser(null);
       setProfile(null);
       setSettings(null);

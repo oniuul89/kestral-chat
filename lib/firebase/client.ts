@@ -6,9 +6,12 @@ import {
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { isFirestoreQuotaError } from './read-optimization';
 
 const envAuthDomain = (process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || '')
   .trim()
@@ -30,17 +33,43 @@ function createOptimizedFirestore(): Firestore {
   if (typeof window === 'undefined') {
     return getFirestore(app, databaseId);
   }
+  // Prefer IndexedDB multi-tab persistent cache so refreshes and revisits serve
+  // unchanged conversations, profiles, and messages from disk without extra reads.
   try {
     return initializeFirestore(
       app,
       {
-        localCache: memoryLocalCache(),
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
         experimentalAutoDetectLongPolling: true,
       },
       databaseId
     );
   } catch {
-    return getFirestore(app, databaseId);
+    try {
+      return initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache(),
+          experimentalAutoDetectLongPolling: true,
+        },
+        databaseId
+      );
+    } catch {
+      try {
+        return initializeFirestore(
+          app,
+          {
+            localCache: memoryLocalCache(),
+            experimentalAutoDetectLongPolling: true,
+          },
+          databaseId
+        );
+      } catch {
+        return getFirestore(app, databaseId);
+      }
+    }
   }
 }
 
@@ -57,6 +86,9 @@ export async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      return;
+    }
     if (error instanceof Error && error.message.includes('the client is offline')) {
       if (navigator.onLine) {
         // Retry once after transport auto-detection settles (e.g. behind proxy/VPN)

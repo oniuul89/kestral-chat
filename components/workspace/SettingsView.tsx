@@ -1,26 +1,34 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowLeft,
+  AtSign,
   Bell,
   Camera,
   Check,
+  ChevronRight,
+  Copy,
   Crop,
   ExternalLink,
   Loader2,
   LogOut,
-  Monitor,
-  Moon,
+  Palette,
   RotateCcw,
-  ShieldCheck,
-  Sun,
+  Search,
+  Shield,
   Trash2,
   Upload,
+  User,
+  Volume2,
+  X,
 } from 'lucide-react';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { AvatarCropperModal } from '@/components/ui/AvatarCropperModal';
 import { PWAInstallButton } from '@/components/pwa/PWAInstallButton';
 import { useTheme } from '@/components/providers/ThemeProvider';
+import { SettingsAppearancePanel } from '@/components/workspace/settings/SettingsAppearancePanel';
 import {
   BLUEPRINT_LIMITS,
   normalizeUsernameInput,
@@ -29,14 +37,18 @@ import {
 } from '@/lib/firebase/messaging';
 import { validateAvatarFileInput } from '@/lib/messaging/avatar';
 import {
-  classifyHostEnvironment,
   getNotificationEnvStatus,
+  playMentionAlertSound,
   playMessageAlertSound,
   showDesktopNotification,
   unlockAlertAudio,
-  type HostEnvironmentKind,
   type NotificationEnvStatus,
 } from '@/lib/messaging/alerts';
+import {
+  filterSettingsSections,
+  SETTINGS_SECTIONS,
+  type SettingsSectionId,
+} from '@/lib/messaging/preferences';
 import type { ThemePreference, UserProfile, UserSettings } from '@/types/messaging';
 
 interface SettingsViewProps {
@@ -49,6 +61,17 @@ interface SettingsViewProps {
   onNotify: (title: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
+const SECTION_ICONS: Record<
+  SettingsSectionId,
+  React.ComponentType<{ className?: string }>
+> = {
+  profile: User,
+  appearance: Palette,
+  privacy: Shield,
+  notifications: Bell,
+  account: LogOut,
+};
+
 export function SettingsView({
   user,
   settings,
@@ -58,9 +81,14 @@ export function SettingsView({
   signingOut = false,
   onNotify,
 }: SettingsViewProps) {
-  const { setTheme } = useTheme();
+  const { setTheme, prefs, updatePrefs, resetPrefs } = useTheme();
   const avatarInputRef = useRef<HTMLInputElement>(null);
 
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('profile');
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [sectionSearch, setSectionSearch] = useState('');
+
+  // Profile form state
   const [displayName, setDisplayName] = useState(user.displayName);
   const [username, setUsername] = useState(user.username);
   const [bio, setBio] = useState(user.bio);
@@ -77,10 +105,6 @@ export function SettingsView({
   const [notifEnvStatus, setNotifEnvStatus] = useState<NotificationEnvStatus>(() =>
     getNotificationEnvStatus()
   );
-  const [hostEnv] = useState<HostEnvironmentKind>(() =>
-    typeof window !== 'undefined' ? classifyHostEnvironment(window.location.hostname) : 'dev-preview'
-  );
-  const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
 
   useEffect(() => {
     const refresh = () => setNotifEnvStatus(getNotificationEnvStatus());
@@ -106,9 +130,21 @@ export function SettingsView({
     };
   }, []);
 
+  const visibleSections = useMemo(
+    () => filterSettingsSections(sectionSearch),
+    [sectionSearch]
+  );
+
+  const activeSectionMeta = useMemo(
+    () => SETTINGS_SECTIONS.find((s) => s.id === activeSection) ?? SETTINGS_SECTIONS[0],
+    [activeSection]
+  );
+
   const cleanedUsername = useMemo(() => normalizeUsernameInput(username), [username]);
   const displayNameTrimmed = displayName.trim();
-  const isNameValid = displayNameTrimmed.length >= 2 && displayNameTrimmed.length <= BLUEPRINT_LIMITS.DISPLAY_NAME_MAX;
+  const isNameValid =
+    displayNameTrimmed.length >= 2 &&
+    displayNameTrimmed.length <= BLUEPRINT_LIMITS.DISPLAY_NAME_MAX;
   const isUsernameValid = BLUEPRINT_LIMITS.USERNAME_REGEX.test(cleanedUsername);
 
   const hasProfileChanges =
@@ -117,6 +153,11 @@ export function SettingsView({
     bio.trim() !== (user.bio || '').trim();
 
   const canRepositionCurrentPhoto = Boolean(avatarUrl && avatarUrl.startsWith('data:image/'));
+
+  const handleSelectSection = (id: SettingsSectionId) => {
+    setActiveSection(id);
+    setMobileDetailOpen(true);
+  };
 
   const openCropperForFile = (file: File) => {
     const err = validateAvatarFileInput(file);
@@ -235,6 +276,14 @@ export function SettingsView({
     }
   };
 
+  const handleCopyUsername = () => {
+    const handle = `@${user.username}`;
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(handle).catch(() => undefined);
+      onNotify(`Copied ${handle}`, 'success');
+    }
+  };
+
   const patchSettings = async (patch: Partial<Omit<UserSettings, 'userId'>>) => {
     try {
       const next = await updateUserSettings(user.id, settings, patch);
@@ -311,11 +360,26 @@ export function SettingsView({
         );
       }
     } catch {
-      onNotify('Could not request notification permission here — open Kestrel in a full tab.', 'info');
+      onNotify(
+        'Could not request notification permission here — open Kestrel in a full tab.',
+        'info'
+      );
     }
   };
 
-  const handleTestNotification = () => {
+  const handlePreviewMessageChime = () => {
+    unlockAlertAudio();
+    playMessageAlertSound();
+    onNotify('Played message chime', 'info');
+  };
+
+  const handlePreviewMentionChime = () => {
+    unlockAlertAudio();
+    playMentionAlertSound();
+    onNotify('Played group @mention chime', 'info');
+  };
+
+  const handleTestDesktopAlert = () => {
     unlockAlertAudio();
     if (settings.notificationPreferences.sound) {
       playMessageAlertSound();
@@ -327,7 +391,7 @@ export function SettingsView({
         tag: 'kestrel-test-alert',
         renotify: true,
       });
-      onNotify('Test desktop notification and sound sent', 'success');
+      onNotify('Test desktop notification sent', 'success');
       return;
     }
     onNotify(
@@ -339,630 +403,871 @@ export function SettingsView({
   };
 
   return (
-    <div className="flex-1 h-full overflow-y-auto bg-[var(--bg-workspace)] px-4 sm:px-8 py-6 pb-24 md:pb-8">
-      <div className="max-w-3xl mx-auto space-y-8">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="flex-1 flex min-w-0 min-h-0 h-full bg-[var(--bg-workspace)]">
+      {/* Settings Sub Sidebar */}
+      <aside
+        aria-label="Settings Navigation"
+        className={`${
+          mobileDetailOpen ? 'hidden md:flex' : 'flex'
+        } flex-col w-full md:w-[264px] lg:w-[288px] shrink-0 border-r border-[var(--border-hairline)] bg-[var(--bg-canvas)] min-h-0`}
+      >
+        {/* Sub-sidebar header */}
+        <div className="px-4 pt-5 pb-3 border-b border-[var(--border-hairline)] space-y-3">
           <div>
-            <h1 className="font-display text-2xl font-bold text-[var(--text-primary)]">
-              Profile &amp; Settings
+            <h1 className="font-display text-lg font-bold text-[var(--text-primary)] tracking-tight">
+              Settings
             </h1>
-            <p className="mt-1 text-sm text-[var(--text-secondary)]">
-              Customize your profile photo, display name, username, bio, and workspace preferences.
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              Identity, workspace look, and controls
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <PWAInstallButton />
+
+          {/* Search settings filter */}
+          <div className="relative">
+            <Search
+              className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              value={sectionSearch}
+              onChange={(e) => setSectionSearch(e.target.value)}
+              placeholder="Find a setting…"
+              aria-label="Filter settings sections"
+              className="w-full h-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] pl-8 pr-8 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 focus:border-[var(--accent-primary)]"
+            />
+            {sectionSearch && (
+              <button
+                type="button"
+                onClick={() => setSectionSearch('')}
+                aria-label="Clear settings filter"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Profile Studio Section */}
-        <section
-          aria-label="Profile Identity"
-          className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden"
-        >
-          {/* Live Profile Header & Drag-and-Drop Photo Zone */}
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOverAvatar(true);
-            }}
-            onDragLeave={() => setDragOverAvatar(false)}
-            onDrop={handleAvatarDrop}
-            className={`p-5 sm:p-6 border-b border-[var(--border-hairline)] transition-colors ${
-              dragOverAvatar
-                ? 'bg-[var(--accent-soft)]'
-                : 'bg-[var(--bg-workspace)]'
-            }`}
+        {/* Account quick identity strip */}
+        <div className="px-3 pt-3">
+          <button
+            type="button"
+            onClick={() => handleSelectSection('profile')}
+            className="w-full flex items-center gap-3 p-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] transition-colors text-left"
           >
-            <div className="flex flex-col sm:flex-row sm:items-center gap-5">
-              <div className="flex items-center gap-4 min-w-0 flex-1">
-                <button
-                  type="button"
-                  onClick={() => avatarInputRef.current?.click()}
-                  disabled={savingAvatar}
-                  aria-label="Upload and position profile photo"
-                  title="Upload and position profile photo"
-                  className="relative group rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] disabled:opacity-60 shrink-0"
-                >
-                  <UserAvatar
-                    name={displayNameTrimmed || user.displayName}
-                    avatarUrl={avatarUrl}
-                    size="xl"
-                    isOnline={settings.privacyPreferences.showOnline}
-                  />
-                  <span className="absolute inset-0 rounded-full bg-black/45 text-white opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                    <Camera className="w-5 h-5" aria-hidden="true" />
-                  </span>
-                  <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--accent-primary)] text-white flex items-center justify-center ring-2 ring-[var(--bg-workspace)] shadow-xs">
-                    {savingAvatar ? (
-                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Camera className="w-3 h-3" aria-hidden="true" />
-                    )}
-                  </span>
-                </button>
-
-                <div className="min-w-0 space-y-0.5">
-                  <p className="font-display text-lg font-bold text-[var(--text-primary)] truncate">
-                    {displayNameTrimmed || user.displayName}
-                  </p>
-                  <p className="text-xs font-mono-tabular text-[var(--text-secondary)] truncate">
-                    @{cleanedUsername || user.username} · {user.email}
-                  </p>
-                  <p className="text-xs text-[var(--text-muted)] line-clamp-2 pt-0.5">
-                    {bio.trim() || 'Add a short bio so people know who you are.'}
-                  </p>
-                </div>
-              </div>
-
-              <input
-                ref={avatarInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
-                onChange={handleAvatarInputChange}
-                className="hidden"
-              />
-
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => avatarInputRef.current?.click()}
-                  disabled={savingAvatar}
-                  className="h-9 px-3.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
-                >
-                  {savingAvatar ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  <span>{avatarUrl ? 'Change photo' : 'Upload photo'}</span>
-                </button>
-
-                {canRepositionCurrentPhoto && (
-                  <button
-                    type="button"
-                    onClick={handleOpenRepositionExisting}
-                    disabled={savingAvatar}
-                    className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
-                  >
-                    <Crop className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Reposition</span>
-                  </button>
-                )}
-
-                {avatarUrl && (
-                  <button
-                    type="button"
-                    onClick={() => void handleRemoveAvatar()}
-                    disabled={savingAvatar}
-                    aria-label="Remove profile photo"
-                    className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--status-danger)]/10 text-xs font-medium text-[var(--status-danger)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Remove</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <p className="mt-3 text-[11px] text-[var(--text-muted)]">
-              {dragOverAvatar
-                ? 'Drop your photo here to open the position & zoom editor.'
-                : 'Click Change photo or drag & drop an image (JPG, PNG, WebP, GIF up to 8 MB) to crop, zoom, and frame it.'}
-            </p>
-          </div>
-
-          {/* Editable Profile Form */}
-          <form onSubmit={handleSaveProfile} className="p-5 sm:p-6 space-y-4">
-            <div className="grid sm:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="settings-name"
-                    className="block text-xs font-semibold text-[var(--text-secondary)]"
-                  >
-                    Display name
-                  </label>
-                  <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
-                    {displayName.length}/{BLUEPRINT_LIMITS.DISPLAY_NAME_MAX}
-                  </span>
-                </div>
-                <input
-                  id="settings-name"
-                  type="text"
-                  maxLength={BLUEPRINT_LIMITS.DISPLAY_NAME_MAX}
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  required
-                  placeholder="Your full name"
-                  className="w-full h-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
-                />
-                {!isNameValid && (
-                  <p className="text-[11px] text-[var(--status-danger)]">
-                    Enter at least 2 characters.
-                  </p>
-                )}
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="settings-username"
-                    className="block text-xs font-semibold text-[var(--text-secondary)]"
-                  >
-                    Username
-                  </label>
-                  <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
-                    {cleanedUsername.length}/{BLUEPRINT_LIMITS.USERNAME_MAX}
-                  </span>
-                </div>
-                <div className="relative">
-                  <span
-                    aria-hidden="true"
-                    className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-mono-tabular text-[var(--text-muted)] select-none"
-                  >
-                    @
-                  </span>
-                  <input
-                    id="settings-username"
-                    type="text"
-                    maxLength={BLUEPRINT_LIMITS.USERNAME_MAX}
-                    value={username}
-                    onChange={(e) =>
-                      setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))
-                    }
-                    required
-                    placeholder="your_handle"
-                    className="w-full h-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] pl-7 pr-3 text-sm font-mono-tabular text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
-                  />
-                </div>
-                {!isUsernameValid && (
-                  <p className="text-[11px] text-[var(--status-danger)]">
-                    Use 3–24 lowercase letters, numbers, or underscores.
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="settings-bio"
-                  className="block text-xs font-semibold text-[var(--text-secondary)]"
-                >
-                  Bio
-                </label>
-                <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
-                  {bio.length}/{BLUEPRINT_LIMITS.BIO_MAX}
-                </span>
-              </div>
-              <textarea
-                id="settings-bio"
-                rows={3}
-                maxLength={BLUEPRINT_LIMITS.BIO_MAX}
-                value={bio}
-                onChange={(e) => setBio(e.target.value)}
-                placeholder="Write a short note about yourself, role, or status…"
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] resize-none focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
-              />
-            </div>
-
-            <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-xs text-[var(--text-muted)]">
-                {hasProfileChanges
-                  ? 'You have unsaved profile changes.'
-                  : 'Profile is synced across all your chats and groups.'}
-              </span>
-
-              <div className="flex items-center gap-2 ml-auto">
-                {hasProfileChanges && (
-                  <button
-                    type="button"
-                    disabled={savingProfile}
-                    onClick={handleResetProfileForm}
-                    className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Reset</span>
-                  </button>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={savingProfile || !hasProfileChanges || !isNameValid || !isUsernameValid}
-                  className="h-9 px-4 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
-                >
-                  {savingProfile ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  <span>{savingProfile ? 'Saving…' : 'Save Profile'}</span>
-                </button>
-              </div>
-            </div>
-          </form>
-        </section>
-
-        {/* Appearance */}
-        <section
-          aria-label="Appearance"
-          className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 sm:p-6 space-y-4"
-        >
-          <div>
-            <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-              Appearance
-            </h2>
-            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-              Switch between Light mode, Dark mode, or your device theme.
-            </p>
-          </div>
-          <div className="grid grid-cols-3 gap-2.5">
-            {(
-              [
-                { id: 'light', label: 'Light', icon: Sun },
-                { id: 'dark', label: 'Dark', icon: Moon },
-                { id: 'system', label: 'System', icon: Monitor },
-              ] as const
-            ).map((opt) => {
-              const Icon = opt.icon;
-              const active = settings.theme === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => handleThemeChange(opt.id)}
-                  className={`flex items-center justify-center gap-2 h-11 rounded-xl border text-xs font-semibold transition-colors ${
-                    active
-                      ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]'
-                      : 'border-[var(--border-hairline)] bg-[var(--bg-workspace)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" aria-hidden="true" />
-                  <span>{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Privacy */}
-        <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 sm:p-6 space-y-4">
-          <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-            Privacy Controls
-          </h2>
-          <div className="divide-y divide-[var(--border-hairline)]">
-            {(
-              [
-                {
-                  key: 'showOnline',
-                  title: 'Show online status',
-                  desc: 'Allow contacts and conversation members to see when you are connected.',
-                },
-                {
-                  key: 'showLastSeen',
-                  title: 'Show last active timestamp',
-                  desc: 'Display your last active time when offline.',
-                },
-                {
-                  key: 'readReceipts',
-                  title: 'Send read receipts',
-                  desc: 'Let senders know when you have viewed their messages.',
-                },
-                {
-                  key: 'discoverableByUsername',
-                  title: 'Discoverable in username search',
-                  desc: 'Allow other users to find your profile by @username.',
-                },
-              ] as const
-            ).map((item) => {
-              const enabled = settings.privacyPreferences[item.key];
-              return (
-                <div key={item.key} className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0">
-                  <div>
-                    <p className="text-sm font-medium text-[var(--text-primary)]">{item.title}</p>
-                    <p className="text-xs text-[var(--text-muted)]">{item.desc}</p>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={enabled}
-                    aria-label={item.title}
-                    onClick={() =>
-                      patchSettings({
-                        privacyPreferences: {
-                          ...settings.privacyPreferences,
-                          [item.key]: !enabled,
-                        },
-                      })
-                    }
-                    className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
-                      enabled ? 'bg-[var(--accent-primary)]' : 'bg-slate-300 dark:bg-slate-700'
-                    }`}
-                  >
-                    <span
-                      className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
-                        enabled ? 'translate-x-5.5' : 'translate-x-0.5'
-                      }`}
-                    />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Notifications */}
-        <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 sm:p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-              Notifications
-            </h2>
-            <div className="flex flex-wrap items-center gap-2">
-              {(notifEnvStatus === 'granted' || settings.notificationPreferences.sound) && (
-                <button
-                  type="button"
-                  onClick={handleTestNotification}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)]"
-                >
-                  <Bell className="w-3.5 h-3.5" aria-hidden="true" />
-                  Test Alert
-                </button>
-              )}
-              {notifEnvStatus === 'prompt' && (
-                <button
-                  type="button"
-                  onClick={handleRequestBrowserNotifications}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] px-3 py-1.5 text-xs font-semibold text-white transition-colors"
-                >
-                  <Bell className="w-3.5 h-3.5" aria-hidden="true" />
-                  Allow Browser Alerts
-                </button>
-              )}
-              {notifEnvStatus === 'iframe-restricted' && (
-                <a
-                  href={typeof window !== 'undefined' ? window.location.href : '/'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] px-3 py-1.5 text-xs font-semibold text-white transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                  Open in Full Tab
-                </a>
-              )}
-            </div>
-          </div>
-
-          {notifEnvStatus === 'iframe-restricted' && (
-            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs text-[var(--text-primary)] leading-relaxed">
-              Browser security blocks desktop notification permission prompts inside embedded previews. Click{' '}
-              <strong className="font-semibold">Open in Full Tab</strong> above to allow OS popups — call ringtones and message sounds already work here.
-            </div>
-          )}
-
-          {notifEnvStatus === 'denied' && (
-            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--status-warning)]/12 px-3.5 py-2.5 text-xs text-[var(--text-primary)] leading-relaxed">
-              Desktop notifications are currently blocked by your browser for this site. Click the tune/lock icon beside the address bar, set{' '}
-              <strong className="font-semibold">Notifications</strong> to <strong className="font-semibold">Allow</strong>, and return here.
-            </div>
-          )}
-
-          <div className="divide-y divide-[var(--border-hairline)]">
-            {(
-              [
-                {
-                  key: 'inApp',
-                  title: 'In-app message alerts',
-                  desc: 'Show toast notifications when messages arrive in background chats.',
-                },
-                {
-                  key: 'sound',
-                  title: 'Call ringtone & message sounds',
-                  desc: 'Play incoming call ringtone and message chime even from background tabs.',
-                },
-                {
-                  key: 'preview',
-                  title: 'Show message preview',
-                  desc: 'Include message text inside alert notifications.',
-                },
-                {
-                  key: 'browser',
-                  title: 'Desktop / browser notifications',
-                  desc:
-                    notifEnvStatus === 'granted'
-                      ? 'Active — calls and messages will pop up when you work in another tab.'
-                      : notifEnvStatus === 'iframe-restricted'
-                        ? 'Saved for full browser tabs (embedded previews restrict OS popups).'
-                        : notifEnvStatus === 'denied'
-                          ? 'Blocked in browser site settings — allow notifications in your address bar.'
-                          : 'Pop up call and message alerts when you are working in another tab.',
-                },
-              ] as const
-            ).map((item) => {
-              const enabled = settings.notificationPreferences[item.key];
-              return (
-                <div key={item.key} className="flex items-center justify-between gap-4 py-3 first:pt-0 last:pb-0">
-                  <div>
-                    <p className="text-sm font-medium text-[var(--text-primary)]">{item.title}</p>
-                    <p className="text-xs text-[var(--text-muted)]">{item.desc}</p>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={enabled}
-                    aria-label={item.title}
-                    onClick={() => {
-                      if (item.key === 'browser' && !enabled) {
-                        void handleRequestBrowserNotifications();
-                        return;
-                      }
-                      void patchSettings({
-                        notificationPreferences: {
-                          ...settings.notificationPreferences,
-                          [item.key]: !enabled,
-                        },
-                      });
-                    }}
-                    className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
-                      enabled ? 'bg-[var(--accent-primary)]' : 'bg-slate-300 dark:bg-slate-700'
-                    }`}
-                  >
-                    <span
-                      className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
-                        enabled ? 'translate-x-5.5' : 'translate-x-0.5'
-                      }`}
-                    />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Share / Publish App Link */}
-        <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 sm:p-6 space-y-3">
-          {hostEnv === 'dev-preview' ? (
-            <>
-              <div>
-                <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-                  Publish for Public Access
-                </h2>
-                <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-                  You are currently viewing a private development preview. Other people cannot open this preview URL directly.
-                </p>
-              </div>
-              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-workspace)] p-3.5 space-y-2 text-xs text-[var(--text-secondary)] leading-relaxed">
-                <p>
-                  <strong className="font-semibold text-[var(--text-primary)]">Option 1 (Quickest):</strong>{' '}
-                  Use the <strong className="font-semibold text-[var(--text-primary)]">Share</strong> or{' '}
-                  <strong className="font-semibold text-[var(--text-primary)]">Deploy</strong> button in the top-right toolbar of AI Studio to publish your live link.
-                </p>
-                <p>
-                  <strong className="font-semibold text-[var(--text-primary)]">Option 2 (Free custom-style domain):</strong>{' '}
-                  Push this project to GitHub, import it on{' '}
-                  <strong className="font-semibold text-[var(--text-primary)]">Vercel</strong> (free tier) to get a permanent{' '}
-                  <span className="font-mono text-[var(--text-primary)]">your-app.vercel.app</span> link, then add that domain under{' '}
-                  <strong className="font-semibold text-[var(--text-primary)]">Firebase Console → Authentication → Settings → Authorized domains</strong>.
-                </p>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-                    Public Web Link
-                  </h2>
-                  <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                    Share this link so anyone can open Kestrel in a full browser tab on mobile or desktop.
-                  </p>
-                </div>
-                <a
-                  href={appOrigin || '/'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold shrink-0 transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                  Open in full tab
-                </a>
-              </div>
-              <div className="flex items-center gap-2 pt-1">
-                <input
-                  type="text"
-                  readOnly
-                  value={appOrigin}
-                  aria-label="Public app URL"
-                  className="w-full h-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 text-xs font-mono text-[var(--text-primary)] select-all"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (typeof navigator !== 'undefined' && navigator.clipboard && appOrigin) {
-                      navigator.clipboard.writeText(appOrigin).catch(() => {});
-                      onNotify('App link copied to clipboard!', 'success');
-                    }
-                  }}
-                  className="h-9 px-3.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)] whitespace-nowrap shrink-0"
-                >
-                  Copy Link
-                </button>
-              </div>
-            </>
-          )}
-        </section>
-
-        {/* Security & Architecture Guarantees */}
-        <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 sm:p-6 space-y-2">
-          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-            <ShieldCheck className="w-4 h-4 text-[var(--accent-primary)]" aria-hidden="true" />
-            <span>Security &amp; Transport Guarantees</span>
-          </div>
-          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-            Accounts are authenticated via Firebase Authentication (Email/Password with email verification or Google Sign-In). Conversations, messages, reactions, and call signaling sync in real time over Cloud Firestore with security rules enforcing conversation membership, schema validation, and PII isolation.
-          </p>
-          <p className="text-[11px] text-[var(--text-muted)]">
-            WebRTC calling uses multi-provider STUN ICE negotiation with automatic TURN relay fallback for strict mobile and firewall networks.
-          </p>
-        </section>
-
-        {/* Sign Out / Account Session */}
-        <section
-          aria-label="Account Session"
-          className="rounded-2xl border border-[var(--status-danger)]/25 bg-[var(--bg-canvas)] p-5 sm:p-6"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-            <div className="min-w-0 space-y-1">
-              <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-                Sign Out
-              </h2>
-              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                Signed in as{' '}
-                <span className="font-semibold text-[var(--text-primary)]">
-                  {user.displayName}
-                </span>{' '}
-                <span className="font-mono-tabular text-[var(--text-muted)]">
-                  ({user.email})
-                </span>
-                . Sign out of Kestrel on this device.
+            <UserAvatar
+              name={displayNameTrimmed || user.displayName}
+              avatarUrl={avatarUrl}
+              size="md"
+              isOnline={settings.privacyPreferences.showOnline}
+            />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                {displayNameTrimmed || user.displayName}
+              </p>
+              <p className="text-[11px] font-mono-tabular text-[var(--text-muted)] truncate">
+                @{cleanedUsername || user.username}
               </p>
             </div>
+            <ChevronRight
+              className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0"
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+
+        {/* Sub-sidebar section links */}
+        <nav
+          aria-label="Settings Categories"
+          className="flex-1 overflow-y-auto px-3 py-3 pb-24 md:pb-4 space-y-1"
+        >
+          {visibleSections.length === 0 ? (
+            <div className="px-3 py-6 text-center space-y-2">
+              <p className="text-xs text-[var(--text-secondary)]">
+                No settings match &ldquo;{sectionSearch}&rdquo;.
+              </p>
+              <button
+                type="button"
+                onClick={() => setSectionSearch('')}
+                className="text-xs font-semibold text-[var(--accent-primary)] hover:underline"
+              >
+                Clear search
+              </button>
+            </div>
+          ) : (
+            visibleSections.map((section) => {
+              const Icon = SECTION_ICONS[section.id];
+              const isActive = activeSection === section.id;
+              const isDangerItem = section.id === 'account';
+              return (
+                <button
+                  key={section.id}
+                  type="button"
+                  onClick={() => handleSelectSection(section.id)}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] ${
+                    isActive
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <span
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 transition-colors ${
+                      isActive
+                        ? 'bg-[var(--accent-primary)] text-white'
+                        : isDangerItem
+                          ? 'bg-[var(--bg-workspace)] border border-[var(--border-hairline)] text-[var(--status-danger)]'
+                          : 'bg-[var(--bg-workspace)] border border-[var(--border-hairline)] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span
+                      className={`block text-[13px] leading-tight truncate ${
+                        isActive ? 'font-semibold' : 'font-medium text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {section.label}
+                    </span>
+                    <span className="block text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                      {section.summary}
+                    </span>
+                  </span>
+                  <ChevronRight
+                    className={`w-3.5 h-3.5 shrink-0 md:hidden ${
+                      isActive ? 'text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'
+                    }`}
+                    aria-hidden="true"
+                  />
+                </button>
+              );
+            })
+          )}
+        </nav>
+      </aside>
+
+      {/* Settings Active Section Pane */}
+      <main
+        aria-label={activeSectionMeta.label}
+        className={`${
+          mobileDetailOpen ? 'flex' : 'hidden md:flex'
+        } flex-1 flex-col min-w-0 min-h-0 bg-[var(--bg-workspace)]`}
+      >
+        {/* Contextual Top Breadcrumb Header */}
+        <header className="shrink-0 flex items-center justify-between gap-4 px-4 sm:px-8 py-4 border-b border-[var(--border-hairline)] bg-[var(--bg-workspace)]">
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={onSignOut}
-              disabled={signingOut}
-              className="inline-flex items-center justify-center gap-2 h-10 px-4 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger)]/10 hover:bg-[var(--status-danger)] hover:text-white text-xs font-semibold text-[var(--status-danger)] transition-colors disabled:opacity-55 whitespace-nowrap shrink-0"
+              onClick={() => setMobileDetailOpen(false)}
+              aria-label="Back to Settings menu"
+              className="md:hidden w-9 h-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center justify-center text-[var(--text-primary)] shrink-0"
             >
-              {signingOut ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <LogOut className="w-4 h-4" aria-hidden="true" />
-              )}
-              <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>
+              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
             </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                <span>Settings</span>
+                <span aria-hidden="true">/</span>
+                <span className="text-[var(--text-primary)] font-medium truncate">
+                  {activeSectionMeta.label}
+                </span>
+              </div>
+              <h2 className="font-display text-lg sm:text-xl font-bold text-[var(--text-primary)] truncate mt-0.5">
+                {activeSectionMeta.label}
+              </h2>
+            </div>
           </div>
-        </section>
-      </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+          </div>
+        </header>
+
+        {/* Section Body with smooth compositor-only transition */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 pb-24 md:pb-10">
+          <div className="max-w-3xl mx-auto">
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div
+                key={activeSection}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+              >
+                {/* 1. PROFILE */}
+                {activeSection === 'profile' && (
+                  <div className="space-y-6">
+                    <section
+                      aria-label="Profile Identity"
+                      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden"
+                    >
+                      {/* Drag-and-Drop Photo Zone */}
+                      <div
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          setDragOverAvatar(true);
+                        }}
+                        onDragLeave={() => setDragOverAvatar(false)}
+                        onDrop={handleAvatarDrop}
+                        className={`p-5 sm:p-6 border-b border-[var(--border-hairline)] transition-colors ${
+                          dragOverAvatar
+                            ? 'bg-[var(--accent-soft)]'
+                            : 'bg-[var(--bg-workspace)]'
+                        }`}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+                          <div className="flex items-center gap-4 min-w-0 flex-1">
+                            <button
+                              type="button"
+                              onClick={() => avatarInputRef.current?.click()}
+                              disabled={savingAvatar}
+                              aria-label="Upload and position profile photo"
+                              title="Upload and position profile photo"
+                              className="relative group rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] disabled:opacity-60 shrink-0"
+                            >
+                              <UserAvatar
+                                name={displayNameTrimmed || user.displayName}
+                                avatarUrl={avatarUrl}
+                                size="xl"
+                                isOnline={settings.privacyPreferences.showOnline}
+                              />
+                              <span className="absolute inset-0 rounded-full bg-black/45 text-white opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                                <Camera className="w-5 h-5" aria-hidden="true" />
+                              </span>
+                              <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--accent-primary)] text-white flex items-center justify-center ring-2 ring-[var(--bg-workspace)] shadow-xs">
+                                {savingAvatar ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                ) : (
+                                  <Camera className="w-3 h-3" aria-hidden="true" />
+                                )}
+                              </span>
+                            </button>
+
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="font-display text-lg font-bold text-[var(--text-primary)] truncate">
+                                {displayNameTrimmed || user.displayName}
+                              </p>
+                              <p className="text-xs font-mono-tabular text-[var(--text-secondary)] truncate">
+                                @{cleanedUsername || user.username} · {user.email}
+                              </p>
+                              <p className="text-xs text-[var(--text-muted)] line-clamp-2 pt-0.5">
+                                {bio.trim() || 'Add a short bio so people know who you are.'}
+                              </p>
+                            </div>
+                          </div>
+
+                          <input
+                            ref={avatarInputRef}
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                            onChange={handleAvatarInputChange}
+                            className="hidden"
+                          />
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => avatarInputRef.current?.click()}
+                              disabled={savingAvatar}
+                              className="h-9 px-3.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+                            >
+                              {savingAvatar ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                              <span>{avatarUrl ? 'Change photo' : 'Upload photo'}</span>
+                            </button>
+
+                            {canRepositionCurrentPhoto && (
+                              <button
+                                type="button"
+                                onClick={handleOpenRepositionExisting}
+                                disabled={savingAvatar}
+                                className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+                              >
+                                <Crop className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Reposition</span>
+                              </button>
+                            )}
+
+                            {avatarUrl && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveAvatar()}
+                                disabled={savingAvatar}
+                                aria-label="Remove profile photo"
+                                className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--status-danger)]/10 text-xs font-medium text-[var(--status-danger)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Remove</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <p className="mt-3 text-[11px] text-[var(--text-muted)]">
+                          {dragOverAvatar
+                            ? 'Drop your photo here to open the position & zoom editor.'
+                            : 'Click Change photo or drag & drop an image (JPG, PNG, WebP, GIF up to 8 MB) to crop, zoom, and frame it.'}
+                        </p>
+                      </div>
+
+                      {/* Editable Profile Form */}
+                      <form onSubmit={handleSaveProfile} className="p-5 sm:p-6 space-y-4">
+                        <div className="grid sm:grid-cols-2 gap-4">
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <label
+                                htmlFor="settings-name"
+                                className="block text-xs font-semibold text-[var(--text-secondary)]"
+                              >
+                                Display name
+                              </label>
+                              <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                                {displayName.length}/{BLUEPRINT_LIMITS.DISPLAY_NAME_MAX}
+                              </span>
+                            </div>
+                            <input
+                              id="settings-name"
+                              type="text"
+                              maxLength={BLUEPRINT_LIMITS.DISPLAY_NAME_MAX}
+                              value={displayName}
+                              onChange={(e) => setDisplayName(e.target.value)}
+                              required
+                              placeholder="Your full name"
+                              className="w-full h-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
+                            />
+                            {!isNameValid && (
+                              <p className="text-[11px] text-[var(--status-danger)]">
+                                Enter at least 2 characters.
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <label
+                                htmlFor="settings-username"
+                                className="block text-xs font-semibold text-[var(--text-secondary)]"
+                              >
+                                Username
+                              </label>
+                              <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                                {cleanedUsername.length}/{BLUEPRINT_LIMITS.USERNAME_MAX}
+                              </span>
+                            </div>
+                            <div className="relative">
+                              <span
+                                aria-hidden="true"
+                                className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-mono-tabular text-[var(--text-muted)] select-none"
+                              >
+                                @
+                              </span>
+                              <input
+                                id="settings-username"
+                                type="text"
+                                maxLength={BLUEPRINT_LIMITS.USERNAME_MAX}
+                                value={username}
+                                onChange={(e) =>
+                                  setUsername(
+                                    e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '')
+                                  )
+                                }
+                                required
+                                placeholder="your_handle"
+                                className="w-full h-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] pl-7 pr-3 text-sm font-mono-tabular text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
+                              />
+                            </div>
+                            {!isUsernameValid && (
+                              <p className="text-[11px] text-[var(--status-danger)]">
+                                Use 3–24 lowercase letters, numbers, or underscores.
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <label
+                              htmlFor="settings-bio"
+                              className="block text-xs font-semibold text-[var(--text-secondary)]"
+                            >
+                              Bio
+                            </label>
+                            <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                              {bio.length}/{BLUEPRINT_LIMITS.BIO_MAX}
+                            </span>
+                          </div>
+                          <textarea
+                            id="settings-bio"
+                            rows={3}
+                            maxLength={BLUEPRINT_LIMITS.BIO_MAX}
+                            value={bio}
+                            onChange={(e) => setBio(e.target.value)}
+                            placeholder="Write a short note about yourself, role, or status…"
+                            className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] resize-none focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
+                          />
+                        </div>
+
+                        <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
+                          <span className="text-xs text-[var(--text-muted)]">
+                            {hasProfileChanges
+                              ? 'You have unsaved profile changes.'
+                              : 'Profile syncs across direct chats (custom group nicknames stay separate).'}
+                          </span>
+
+                          <div className="flex items-center gap-2 ml-auto">
+                            {hasProfileChanges && (
+                              <button
+                                type="button"
+                                disabled={savingProfile}
+                                onClick={handleResetProfileForm}
+                                className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>Reset</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="submit"
+                              disabled={
+                                savingProfile ||
+                                !hasProfileChanges ||
+                                !isNameValid ||
+                                !isUsernameValid
+                              }
+                              className="h-9 px-4 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {savingProfile ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                              <span>{savingProfile ? 'Saving…' : 'Save Profile'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </form>
+                    </section>
+                  </div>
+                )}
+
+                {/* 2. APPEARANCE */}
+                {activeSection === 'appearance' && (
+                  <SettingsAppearancePanel
+                    themePreference={settings.theme}
+                    username={user.username}
+                    onThemeChange={(next) => void handleThemeChange(next)}
+                    onNotify={onNotify}
+                  />
+                )}
+
+                {/* 3. PRIVACY CONTROLS */}
+                {activeSection === 'privacy' && (
+                  <div className="space-y-6">
+                    <section
+                      aria-label="Visibility and Presence"
+                      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] divide-y divide-[var(--border-hairline)] overflow-hidden"
+                    >
+                      {(
+                        [
+                          {
+                            key: 'showOnline',
+                            title: 'Show online status',
+                            desc: 'Allow contacts and conversation members to see when you are connected.',
+                          },
+                          {
+                            key: 'showLastSeen',
+                            title: 'Show last active timestamp',
+                            desc: 'Display your last active time when offline.',
+                          },
+                          {
+                            key: 'readReceipts',
+                            title: 'Send read receipts',
+                            desc: 'Let senders know when you have viewed their messages.',
+                          },
+                          {
+                            key: 'discoverableByUsername',
+                            title: 'Discoverable in username search',
+                            desc: 'Allow other users to find your profile by @username.',
+                          },
+                        ] as const
+                      ).map((item) => {
+                        const enabled = settings.privacyPreferences[item.key];
+                        return (
+                          <div
+                            key={item.key}
+                            className="flex items-center justify-between gap-4 px-5 py-4"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-[var(--text-primary)]">
+                                {item.title}
+                              </p>
+                              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                                {item.desc}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={enabled}
+                              aria-label={item.title}
+                              onClick={() =>
+                                patchSettings({
+                                  privacyPreferences: {
+                                    ...settings.privacyPreferences,
+                                    [item.key]: !enabled,
+                                  },
+                                })
+                              }
+                              className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                                enabled
+                                  ? 'bg-[var(--accent-primary)]'
+                                  : 'bg-slate-300 dark:bg-slate-700'
+                              }`}
+                            >
+                              <span
+                                className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                                  enabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                        );
+                      })}
+
+                      {/* Typing indicator broadcast toggle */}
+                      <div className="flex items-center justify-between gap-4 px-5 py-4">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-[var(--text-primary)]">
+                            Share typing indicator
+                          </p>
+                          <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                            Let others see when you are actively typing in a conversation.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={prefs.showTypingToOthers}
+                          aria-label="Share typing indicator"
+                          onClick={() =>
+                            updatePrefs({ showTypingToOthers: !prefs.showTypingToOthers })
+                          }
+                          className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                            prefs.showTypingToOthers
+                              ? 'bg-[var(--accent-primary)]'
+                              : 'bg-slate-300 dark:bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                              prefs.showTypingToOthers ? 'translate-x-5.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    </section>
+                  </div>
+                )}
+
+                {/* 4. NOTIFICATIONS */}
+                {activeSection === 'notifications' && (
+                  <div className="space-y-6">
+                    {notifEnvStatus === 'iframe-restricted' && (
+                      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--accent-soft)] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-primary)]">
+                        <p className="leading-relaxed">
+                          Embedded previews block OS notification permission prompts. Open Kestrel in a full tab to enable desktop popups.
+                        </p>
+                        <a
+                          href={typeof window !== 'undefined' ? window.location.href : '/'}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Open in Full Tab</span>
+                        </a>
+                      </div>
+                    )}
+
+                    {notifEnvStatus === 'denied' && (
+                      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--status-warning)]/12 px-4 py-3 text-xs text-[var(--text-primary)] leading-relaxed">
+                        Desktop notifications are blocked by your browser for this site. Click the site settings icon in the address bar and set{' '}
+                        <strong className="font-semibold">Notifications</strong> to{' '}
+                        <strong className="font-semibold">Allow</strong>.
+                      </div>
+                    )}
+
+                    {notifEnvStatus === 'prompt' && (
+                      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs text-[var(--text-secondary)]">
+                          Enable native browser notifications to get alerts when Kestrel is in another tab.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void handleRequestBrowserNotifications()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Bell className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Allow Browser Alerts</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Notification Toggles */}
+                    <section
+                      aria-label="Notification Switches"
+                      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] divide-y divide-[var(--border-hairline)] overflow-hidden"
+                    >
+                      {(
+                        [
+                          {
+                            key: 'sound',
+                            title: 'Call ringtone & message sounds',
+                            desc: 'Play incoming call ringtones, regular message chimes, and distinct group @mention alerts.',
+                          },
+                          {
+                            key: 'preview',
+                            title: 'Show message preview',
+                            desc: 'Include message text inside desktop notifications.',
+                          },
+                          {
+                            key: 'browser',
+                            title: 'Desktop / browser notifications',
+                            desc:
+                              notifEnvStatus === 'granted'
+                                ? 'Active — calls and messages pop up when working in another tab.'
+                                : notifEnvStatus === 'iframe-restricted'
+                                  ? 'Saved for full browser tabs (embedded previews restrict OS popups).'
+                                  : notifEnvStatus === 'denied'
+                                    ? 'Blocked in browser site settings — allow notifications in your address bar.'
+                                    : 'Pop up call and message alerts when you are working in another tab.',
+                          },
+                        ] as const
+                      ).map((item) => {
+                        const enabled = settings.notificationPreferences[item.key];
+                        return (
+                          <div
+                            key={item.key}
+                            className="flex items-center justify-between gap-4 px-5 py-4"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-[var(--text-primary)]">
+                                {item.title}
+                              </p>
+                              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                                {item.desc}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={enabled}
+                              aria-label={item.title}
+                              onClick={() => {
+                                if (item.key === 'browser' && !enabled) {
+                                  void handleRequestBrowserNotifications();
+                                  return;
+                                }
+                                void patchSettings({
+                                  notificationPreferences: {
+                                    ...settings.notificationPreferences,
+                                    [item.key]: !enabled,
+                                  },
+                                });
+                              }}
+                              className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                                enabled
+                                  ? 'bg-[var(--accent-primary)]'
+                                  : 'bg-slate-300 dark:bg-slate-700'
+                              }`}
+                            >
+                              <span
+                                className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                                  enabled ? 'translate-x-5.5' : 'translate-x-0.5'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </section>
+
+                    {/* Sound Studio Preview */}
+                    <section aria-label="Sound Studio" className="space-y-3">
+                      <div>
+                        <h3 className="font-display text-sm font-semibold text-[var(--text-primary)]">
+                          Sound Preview
+                        </h3>
+                        <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                          Audition Kestrel&apos;s distinct alert tones and verify audio playback on this device.
+                        </p>
+                      </div>
+
+                      <div className="grid sm:grid-cols-3 gap-3">
+                        <button
+                          type="button"
+                          onClick={handlePreviewMessageChime}
+                          className="flex items-center gap-3 p-3.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-left transition-colors"
+                        >
+                          <span className="w-9 h-9 rounded-lg bg-[var(--bg-workspace)] border border-[var(--border-hairline)] flex items-center justify-center text-[var(--accent-primary)] shrink-0">
+                            <Volume2 className="w-4 h-4" aria-hidden="true" />
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block text-xs font-semibold text-[var(--text-primary)]">
+                              Message Chime
+                            </span>
+                            <span className="block text-[11px] text-[var(--text-muted)]">
+                              Standard two-note tone
+                            </span>
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handlePreviewMentionChime}
+                          className="flex items-center gap-3 p-3.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-left transition-colors"
+                        >
+                          <span className="w-9 h-9 rounded-lg bg-[var(--accent-soft)] flex items-center justify-center text-[var(--accent-primary)] shrink-0">
+                            <AtSign className="w-4 h-4" aria-hidden="true" />
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block text-xs font-semibold text-[var(--text-primary)]">
+                              Group @Mention
+                            </span>
+                            <span className="block text-[11px] text-[var(--text-muted)]">
+                              Distinct rising chime
+                            </span>
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleTestDesktopAlert}
+                          className="flex items-center gap-3 p-3.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-left transition-colors"
+                        >
+                          <span className="w-9 h-9 rounded-lg bg-[var(--bg-workspace)] border border-[var(--border-hairline)] flex items-center justify-center text-[var(--text-primary)] shrink-0">
+                            <Bell className="w-4 h-4" aria-hidden="true" />
+                          </span>
+                          <span className="min-w-0">
+                            <span className="block text-xs font-semibold text-[var(--text-primary)]">
+                              Test Desktop Alert
+                            </span>
+                            <span className="block text-[11px] text-[var(--text-muted)]">
+                              Send sample OS alert
+                            </span>
+                          </span>
+                        </button>
+                      </div>
+                    </section>
+                  </div>
+                )}
+
+                {/* 5. ACCOUNT & SESSION */}
+                {activeSection === 'account' && (
+                  <div className="space-y-6">
+                    {/* Signed-in Identity Overview */}
+                    <section
+                      aria-label="Account Details"
+                      className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] divide-y divide-[var(--border-hairline)] overflow-hidden"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+                        <div className="min-w-0">
+                          <p className="text-xs text-[var(--text-muted)]">Signed-in Email</p>
+                          <p className="text-sm font-medium text-[var(--text-primary)] font-mono-tabular truncate mt-0.5">
+                            {user.email}
+                          </p>
+                        </div>
+                        <span className="text-xs text-[var(--status-online)] font-medium">
+                          Verified account
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+                        <div className="min-w-0">
+                          <p className="text-xs text-[var(--text-muted)]">Your Handle</p>
+                          <p className="text-sm font-medium text-[var(--text-primary)] font-mono-tabular truncate mt-0.5">
+                            @{user.username}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleCopyUsername}
+                          className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Copy handle</span>
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-[var(--text-primary)]">
+                            Reset local display &amp; chat preferences
+                          </p>
+                          <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                            Restore default accent color, chat text size, density, and Enter key behavior on this device.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resetPrefs();
+                            onNotify('Local workspace preferences reset', 'info');
+                          }}
+                          className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Reset defaults</span>
+                        </button>
+                      </div>
+                    </section>
+
+                    {/* Sign Out Section */}
+                    <section
+                      aria-label="Sign Out"
+                      className="rounded-xl border border-[var(--status-danger)]/25 bg-[var(--bg-canvas)] p-5 sm:p-6"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                        <div className="min-w-0 space-y-1">
+                          <h3 className="font-display text-base font-semibold text-[var(--text-primary)]">
+                            Sign Out
+                          </h3>
+                          <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                            Sign out of{' '}
+                            <span className="font-semibold text-[var(--text-primary)]">
+                              {user.displayName}
+                            </span>{' '}
+                            on this browser. Your conversations and profile stay safely synced when you return.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onSignOut}
+                          disabled={signingOut}
+                          className="inline-flex items-center justify-center gap-2 h-10 px-4 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger)]/10 hover:bg-[var(--status-danger)] hover:text-white text-xs font-semibold text-[var(--status-danger)] transition-colors disabled:opacity-55 whitespace-nowrap shrink-0"
+                        >
+                          {signingOut ? (
+                            <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <LogOut className="w-4 h-4" aria-hidden="true" />
+                          )}
+                          <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>
+                        </button>
+                      </div>
+                    </section>
+                  </div>
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </div>
+        </div>
+      </main>
 
       {/* Interactive Profile Photo Cropper & Positioner */}
       <AvatarCropperModal

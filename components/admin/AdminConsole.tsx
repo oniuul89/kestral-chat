@@ -51,6 +51,10 @@ import {
   subscribePlatformConfig,
   subscribeRetentionPolicy,
 } from '@/lib/firebase/admin';
+import {
+  readCachedAdminTelemetry,
+  writeCachedAdminTelemetry,
+} from '@/lib/firebase/read-optimization';
 
 export type AdminSectionId = 'overview' | 'users' | 'groups' | 'storage' | 'controls';
 
@@ -125,6 +129,7 @@ export function AdminConsole({
   const syncSeqRef = useRef(0);
   const initializedRetentionRef = useRef(false);
   const autoCleanupRanRef = useRef(false);
+  const initialDeepSyncDoneRef = useRef(false);
 
   useEffect(() => {
     usersRef.current = rawUsers;
@@ -174,6 +179,17 @@ export function AdminConsole({
             minute: '2-digit',
           })
         );
+        if (typeof window !== 'undefined') {
+          writeCachedAdminTelemetry({
+            storage: window.sessionStorage,
+            payload: {
+              syncedAtMs: syncTime,
+              keepRecentDays,
+              userEmailsByUid: emails,
+              telemetryByConv: convTel,
+            },
+          });
+        }
       } finally {
         if (syncSeqRef.current === seq) {
           setDeepSyncing(false);
@@ -245,44 +261,43 @@ export function AdminConsole({
     );
   }, [retentionLoaded, retentionDocExists, adminUid]);
 
-  // Stable keys so deep telemetry refreshes cleanly when accounts, threads, or retention window change
-  const userIdsKey = useMemo(
-    () =>
-      rawUsers
-        .map((u) => u.uid)
-        .sort()
-        .join(','),
-    [rawUsers]
-  );
-
-  const convIdsKey = useMemo(
-    () =>
-      conversations
-        .map((c) => `${c.id}:${c.lastMessageId}`)
-        .sort()
-        .join(','),
-    [conversations]
-  );
-
+  // Hydrate cached deep telemetry (15-min TTL) or run a single initial scan.
+  // Never re-scan every conversation's messages/attachments on every incoming chat message;
+  // admins can click Refresh whenever they want a fresh deep storage scan.
   useEffect(() => {
     if (!usersLoaded || !convsLoaded || !retentionLoaded) return;
+    if (initialDeepSyncDoneRef.current) return;
+    initialDeepSyncDoneRef.current = true;
+
+    const cached =
+      typeof window !== 'undefined'
+        ? readCachedAdminTelemetry<AdminConversationTelemetry>({
+            storage: window.sessionStorage,
+            keepRecentDays: retentionRef.current.keepRecentDays,
+          })
+        : null;
+
+    if (cached) {
+      setUserEmailsByUid(cached.userEmailsByUid);
+      setTelemetryByConv(cached.telemetryByConv);
+      setLastSyncedAt(
+        new Date(cached.syncedAtMs).toLocaleTimeString('en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      );
+      return;
+    }
+
     const timer = setTimeout(() => {
       void runDeepTelemetrySync(
         usersRef.current,
         convsRef.current,
         retentionRef.current.keepRecentDays
       );
-    }, 120);
+    }, 150);
     return () => clearTimeout(timer);
-  }, [
-    usersLoaded,
-    convsLoaded,
-    retentionLoaded,
-    userIdsKey,
-    convIdsKey,
-    retentionPolicy.keepRecentDays,
-    runDeepTelemetrySync,
-  ]);
+  }, [usersLoaded, convsLoaded, retentionLoaded, runDeepTelemetrySync]);
 
   const enrichedUsers = useMemo<AdminUserRecord[]>(
     () =>

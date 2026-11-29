@@ -1,0 +1,340 @@
+/**
+ * Pure, testable Firestore read-optimization utilities.
+ * Centralizes TTL caching, in-flight request deduplication, presence throttling,
+ * callable conversation filtering, initial delivery guards, and quota error detection.
+ */
+
+export const DEFAULT_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export const DEFAULT_BLOCK_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export const DEFAULT_PRESENCE_HEARTBEAT_MS = 5 * 60 * 1000; // 5 minutes (down from 45s)
+export const DEFAULT_PRESENCE_VISIBILITY_COOLDOWN_MS = 15 * 1000; // 15s tab-switch debounce
+export const DEFAULT_MAX_CALL_SIGNAL_LISTENERS = 20;
+export const DEFAULT_ADMIN_TELEMETRY_TTL_MS = 15 * 60 * 1000; // 15 minutes
+export const ADMIN_TELEMETRY_CACHE_KEY = 'kestrel_admin_telemetry_cache_v1';
+
+interface CacheEntry<T> {
+  value: T;
+  cachedAtMs: number;
+}
+
+export class TtlDocCache<T> {
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+  private readonly store = new Map<string, CacheEntry<T>>();
+  private readonly inflight = new Map<string, Promise<T>>();
+
+  constructor(options?: { ttlMs?: number; maxEntries?: number }) {
+    this.ttlMs = options?.ttlMs ?? DEFAULT_PROFILE_CACHE_TTL_MS;
+    this.maxEntries = options?.maxEntries ?? 300;
+  }
+
+  get(key: string, nowMs: number = Date.now()): T | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (nowMs - entry.cachedAtMs >= this.ttlMs) {
+      this.store.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  hasFresh(key: string, nowMs: number = Date.now()): boolean {
+    const entry = this.store.get(key);
+    if (!entry) return false;
+    if (nowMs - entry.cachedAtMs >= this.ttlMs) {
+      this.store.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  set(key: string, value: T, nowMs: number = Date.now()): void {
+    // Refresh insertion order for simple FIFO/LRU eviction
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    }
+    this.store.set(key, { value, cachedAtMs: nowMs });
+    while (this.store.size > this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.store.delete(oldestKey);
+    }
+  }
+
+  async getOrFetch(
+    key: string,
+    fetcher: () => Promise<T>,
+    nowMs: number = Date.now()
+  ): Promise<T> {
+    if (this.hasFresh(key, nowMs)) {
+      return this.store.get(key)!.value;
+    }
+
+    const existing = this.inflight.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = fetcher()
+      .then((value) => {
+        this.set(key, value, Date.now());
+        this.inflight.delete(key);
+        return value;
+      })
+      .catch((error) => {
+        this.inflight.delete(key);
+        throw error;
+      });
+
+    this.inflight.set(key, promise);
+    return promise;
+  }
+
+  invalidate(key: string): void {
+    this.store.delete(key);
+  }
+
+  clear(): void {
+    this.store.clear();
+    this.inflight.clear();
+  }
+
+  get size(): number {
+    return this.store.size;
+  }
+}
+
+export interface PresenceUpdateDecisionInput {
+  reason: 'heartbeat' | 'visibility' | 'unload';
+  isVisible: boolean;
+  nextOnlineState: boolean;
+  lastOnlineState: boolean | null;
+  lastWrittenAtMs: number;
+  nowMs: number;
+  minHeartbeatIntervalMs?: number;
+  minVisibilityCooldownMs?: number;
+}
+
+/**
+ * Decides whether a client should write a presence update to `/users/{uid}`.
+ * Reduces idle write/read amplification dramatically while keeping online/offline
+ * state responsive when actually opening/closing the app.
+ */
+export function shouldRunPresenceUpdate(input: PresenceUpdateDecisionInput): boolean {
+  const minHeartbeat = input.minHeartbeatIntervalMs ?? DEFAULT_PRESENCE_HEARTBEAT_MS;
+  const minVisibility = input.minVisibilityCooldownMs ?? DEFAULT_PRESENCE_VISIBILITY_COOLDOWN_MS;
+  const elapsed = input.nowMs - input.lastWrittenAtMs;
+
+  if (input.reason === 'unload') {
+    return input.lastOnlineState !== false;
+  }
+
+  if (input.reason === 'heartbeat') {
+    if (!input.isVisible) return false;
+    return elapsed >= minHeartbeat;
+  }
+
+  // Visibility change: ignore duplicate state writes or rapid tab flips
+  if (input.lastOnlineState === input.nextOnlineState) {
+    return false;
+  }
+
+  if (input.lastWrittenAtMs > 0 && elapsed < minVisibility) {
+    return false;
+  }
+
+  return true;
+}
+
+export interface CallableConversationLike {
+  id: string;
+  type: 'direct' | 'group';
+  updatedAt: string;
+  lastMessage?: { createdAt: string } | null;
+}
+
+/**
+ * WebRTC voice calls are 1-on-1 direct-chat only.
+ * Never attach `/calls` listeners to group chats, and cap to the most recently
+ * active direct chats (always including the currently open direct chat).
+ */
+export function filterCallableConversationIds(
+  conversations: CallableConversationLike[],
+  options?: {
+    activeConversationId?: string | null;
+    maxListeners?: number;
+  }
+): string[] {
+  const maxListeners = options?.maxListeners ?? DEFAULT_MAX_CALL_SIGNAL_LISTENERS;
+  const activeId = options?.activeConversationId ?? null;
+
+  const direct = conversations.filter((c) => c.type === 'direct');
+  const sorted = [...direct].sort((a, b) => {
+    const aMs = Date.parse(a.lastMessage?.createdAt || a.updatedAt) || 0;
+    const bMs = Date.parse(b.lastMessage?.createdAt || b.updatedAt) || 0;
+    return bMs - aMs;
+  });
+
+  const selected = sorted.slice(0, maxListeners).map((c) => c.id);
+
+  if (
+    activeId &&
+    direct.some((c) => c.id === activeId) &&
+    !selected.includes(activeId)
+  ) {
+    if (selected.length >= maxListeners && selected.length > 0) {
+      selected[selected.length - 1] = activeId;
+    } else {
+      selected.push(activeId);
+    }
+  }
+
+  return selected.sort();
+}
+
+export interface InitialDeliveryCheckInput {
+  currentUserId: string;
+  lastMessageSenderId: string;
+  lastMessageCreatedAt: string;
+  lastReadAt: string | null;
+  lastDeliveredAt?: string | null;
+  unreadCount: number;
+}
+
+/**
+ * Prevents page-refresh write storms where the client re-writes `lastDeliveredAt`
+ * for dozens of already-read or already-delivered historical conversations.
+ */
+export function shouldMarkInitialConversationDelivered(
+  input: InitialDeliveryCheckInput
+): boolean {
+  if (!input.lastMessageSenderId || input.lastMessageSenderId === input.currentUserId) {
+    return false;
+  }
+
+  const msgMs = Date.parse(input.lastMessageCreatedAt);
+  if (!Number.isFinite(msgMs)) {
+    return input.unreadCount > 0;
+  }
+
+  if (input.lastReadAt) {
+    const readMs = Date.parse(input.lastReadAt);
+    if (Number.isFinite(readMs) && readMs >= msgMs) {
+      return false;
+    }
+  }
+
+  if (input.lastDeliveredAt) {
+    const delivMs = Date.parse(input.lastDeliveredAt);
+    if (Number.isFinite(delivMs) && delivMs >= msgMs) {
+      return false;
+    }
+  }
+
+  return input.unreadCount > 0;
+}
+
+/**
+ * Detects Cloud Firestore daily quota / resource-exhausted errors whether raw or
+ * JSON-wrapped by `handleFirestoreError`.
+ */
+export function isFirestoreQuotaError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  if (code.includes('resource-exhausted')) {
+    return true;
+  }
+
+  const rawText =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : String(error);
+
+  const normalized = rawText.toLowerCase();
+  return (
+    normalized.includes('quota limit exceeded') ||
+    normalized.includes('quota exceeded') ||
+    normalized.includes('resource-exhausted') ||
+    normalized.includes('resource_exhausted') ||
+    normalized.includes('free daily read units')
+  );
+}
+
+export interface CachedAdminTelemetryPayload<TTelemetry> {
+  syncedAtMs: number;
+  keepRecentDays: number;
+  userEmailsByUid: Record<string, string>;
+  telemetryByConv: Record<string, TTelemetry>;
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export function readCachedAdminTelemetry<TTelemetry>(options: {
+  storage: StorageLike | null | undefined;
+  keepRecentDays: number;
+  nowMs?: number;
+  ttlMs?: number;
+  cacheKey?: string;
+}): CachedAdminTelemetryPayload<TTelemetry> | null {
+  const { storage, keepRecentDays } = options;
+  if (!storage) return null;
+  const nowMs = options.nowMs ?? Date.now();
+  const ttlMs = options.ttlMs ?? DEFAULT_ADMIN_TELEMETRY_TTL_MS;
+  const cacheKey = options.cacheKey ?? ADMIN_TELEMETRY_CACHE_KEY;
+
+  try {
+    const raw = storage.getItem(cacheKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedAdminTelemetryPayload<TTelemetry>>;
+    if (
+      typeof parsed.syncedAtMs !== 'number' ||
+      !Number.isFinite(parsed.syncedAtMs) ||
+      nowMs - parsed.syncedAtMs >= ttlMs
+    ) {
+      return null;
+    }
+    if (parsed.keepRecentDays !== keepRecentDays) {
+      return null;
+    }
+    if (
+      !parsed.userEmailsByUid ||
+      typeof parsed.userEmailsByUid !== 'object' ||
+      !parsed.telemetryByConv ||
+      typeof parsed.telemetryByConv !== 'object'
+    ) {
+      return null;
+    }
+    return {
+      syncedAtMs: parsed.syncedAtMs,
+      keepRecentDays: parsed.keepRecentDays,
+      userEmailsByUid: parsed.userEmailsByUid,
+      telemetryByConv: parsed.telemetryByConv,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedAdminTelemetry<TTelemetry>(options: {
+  storage: StorageLike | null | undefined;
+  payload: CachedAdminTelemetryPayload<TTelemetry>;
+  cacheKey?: string;
+}): void {
+  const { storage, payload } = options;
+  if (!storage) return;
+  const cacheKey = options.cacheKey ?? ADMIN_TELEMETRY_CACHE_KEY;
+  try {
+    storage.setItem(cacheKey, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota or private-mode errors
+  }
+}

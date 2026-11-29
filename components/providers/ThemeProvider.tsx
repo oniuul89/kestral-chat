@@ -9,6 +9,12 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import { MotionConfig } from 'motion/react';
+import {
+  DEFAULT_WORKSPACE_PREFS,
+  getAccentPalette,
+  parseWorkspacePreferences,
+  type WorkspacePreferences,
+} from '@/lib/messaging/preferences';
 import type { ThemePreference } from '@/types/messaging';
 
 interface ThemeContextValue {
@@ -16,6 +22,9 @@ interface ThemeContextValue {
   resolvedTheme: 'light' | 'dark';
   setTheme: (next: ThemePreference) => void;
   toggleTheme: () => void;
+  prefs: WorkspacePreferences;
+  updatePrefs: (patch: Partial<WorkspacePreferences>) => void;
+  resetPrefs: () => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
@@ -23,9 +32,14 @@ const ThemeContext = createContext<ThemeContextValue>({
   resolvedTheme: 'light',
   setTheme: () => {},
   toggleTheme: () => {},
+  prefs: DEFAULT_WORKSPACE_PREFS,
+  updatePrefs: () => {},
+  resetPrefs: () => {},
 });
 
 const THEME_EVENT = 'kestrel-theme-change';
+const PREFS_STORAGE_KEY = 'kestrel-workspace-prefs';
+const PREFS_EVENT = 'kestrel-prefs-change';
 
 function subscribeTheme(callback: () => void) {
   window.addEventListener('storage', callback);
@@ -50,6 +64,27 @@ function getThemeServerSnapshot(): ThemePreference {
   return 'light';
 }
 
+function subscribePrefs(callback: () => void) {
+  window.addEventListener('storage', callback);
+  window.addEventListener(PREFS_EVENT, callback);
+  return () => {
+    window.removeEventListener('storage', callback);
+    window.removeEventListener(PREFS_EVENT, callback);
+  };
+}
+
+function getPrefsRawSnapshot(): string {
+  try {
+    return window.localStorage.getItem(PREFS_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function getPrefsRawServerSnapshot(): string {
+  return '';
+}
+
 function subscribeSystemDark(callback: () => void) {
   const mql = window.matchMedia('(prefers-color-scheme: dark)');
   mql.addEventListener('change', callback);
@@ -71,15 +106,33 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     getSystemDarkSnapshot,
     () => false
   );
+  const rawPrefs = useSyncExternalStore(
+    subscribePrefs,
+    getPrefsRawSnapshot,
+    getPrefsRawServerSnapshot
+  );
 
   const resolvedTheme: 'light' | 'dark' = useMemo(
     () => (theme === 'system' ? (systemDark ? 'dark' : 'light') : theme),
     [theme, systemDark]
   );
 
+  const prefs = useMemo(() => parseWorkspacePreferences(rawPrefs), [rawPrefs]);
+
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', resolvedTheme === 'dark');
-  }, [resolvedTheme]);
+    const root = document.documentElement;
+    root.classList.toggle('dark', resolvedTheme === 'dark');
+
+    const palette = getAccentPalette(prefs.accent);
+    const tokens = resolvedTheme === 'dark' ? palette.dark : palette.light;
+    root.style.setProperty('--accent-primary', tokens.primary);
+    root.style.setProperty('--accent-primary-hover', tokens.hover);
+    root.style.setProperty('--accent-soft', tokens.soft);
+
+    root.setAttribute('data-chat-scale', prefs.chatScale);
+    root.setAttribute('data-chat-density', prefs.density);
+    root.setAttribute('data-bubble-style', prefs.bubbleStyle);
+  }, [resolvedTheme, prefs.accent, prefs.chatScale, prefs.density, prefs.bubbleStyle]);
 
   useEffect(() => {
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -104,8 +157,30 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     setTheme(next);
   }, [resolvedTheme, setTheme]);
 
+  const updatePrefs = useCallback((patch: Partial<WorkspacePreferences>) => {
+    try {
+      const current = parseWorkspacePreferences(window.localStorage.getItem(PREFS_STORAGE_KEY));
+      const next: WorkspacePreferences = { ...current, ...patch };
+      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
+      window.dispatchEvent(new Event(PREFS_EVENT));
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+  }, []);
+
+  const resetPrefs = useCallback(() => {
+    try {
+      window.localStorage.removeItem(PREFS_STORAGE_KEY);
+      window.dispatchEvent(new Event(PREFS_EVENT));
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+  }, []);
+
   return (
-    <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme, toggleTheme }}>
+    <ThemeContext.Provider
+      value={{ theme, resolvedTheme, setTheme, toggleTheme, prefs, updatePrefs, resetPrefs }}
+    >
       <MotionConfig reducedMotion="user">{children}</MotionConfig>
     </ThemeContext.Provider>
   );

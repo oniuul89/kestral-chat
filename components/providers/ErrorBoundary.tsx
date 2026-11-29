@@ -6,6 +6,7 @@ import {
   extractErrorDescriptor,
   isBrowserExtensionError,
 } from '@/lib/browser/extension-errors';
+import { isFirestoreQuotaError } from '@/lib/firebase/read-optimization';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -71,6 +72,8 @@ export class ErrorBoundary extends React.Component<
       return this.props.children;
     }
 
+    const quotaExceeded = isFirestoreQuotaError(this.state.message);
+
     let friendly = this.state.message;
     try {
       const parsed = JSON.parse(this.state.message) as { error?: string; operationType?: string };
@@ -90,16 +93,20 @@ export class ErrorBoundary extends React.Component<
             </div>
             <div>
               <h1 className="font-display text-lg font-bold text-[var(--text-primary)]">
-                Something went wrong
+                {quotaExceeded ? 'Daily database limit reached' : 'Something went wrong'}
               </h1>
               <p className="text-xs text-[var(--text-secondary)]">
-                Kestrel encountered a connection or permission error.
+                {quotaExceeded
+                  ? 'Firestore free-tier daily read quota has been reached for this database.'
+                  : 'Kestrel encountered a connection or permission error.'}
               </p>
             </div>
           </div>
 
           <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3 text-xs text-[var(--text-secondary)] break-words">
-            {friendly}
+            {quotaExceeded
+              ? 'This free-tier Firestore database resets its daily read quota automatically at midnight Pacific Time (UTC-8 / ~1:00–2:00 PM Bangladesh Time). Reload after reset to continue.'
+              : friendly}
           </div>
 
           <button

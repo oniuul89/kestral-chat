@@ -20,6 +20,11 @@ import {
 import type { User as FirebaseUser } from 'firebase/auth';
 import { auth, db } from './client';
 import { handleFirestoreError, OperationType } from './errors';
+import {
+  DEFAULT_BLOCK_CACHE_TTL_MS,
+  DEFAULT_PROFILE_CACHE_TTL_MS,
+  TtlDocCache,
+} from './read-optimization';
 import { computeMessageDeliveryStatus } from '@/lib/messaging/receipts';
 import { computeSidebarLastMessageStatus } from '@/lib/messaging/realtime';
 import { shouldAcceptIncomingCallOffer } from '@/lib/messaging/call-state';
@@ -70,7 +75,7 @@ export const BLUEPRINT_LIMITS = {
 } as const;
 
 export const DEFAULT_NOTIFICATIONS: NotificationPreferences = {
-  inApp: true,
+  inApp: false,
   browser: true,
   sound: true,
   preview: true,
@@ -82,6 +87,93 @@ export const DEFAULT_PRIVACY: PrivacyPreferences = {
   readReceipts: true,
   discoverableByUsername: true,
 };
+
+// Shared TTL caches eliminate duplicate /users/{uid} and /blocks reads across
+// sidebar conversations, contacts, blocked lists, and modals.
+const userProfileCache = new TtlDocCache<Record<string, unknown> | null>({
+  ttlMs: DEFAULT_PROFILE_CACHE_TTL_MS,
+  maxEntries: 300,
+});
+
+const peerBlockCache = new TtlDocCache<boolean>({
+  ttlMs: DEFAULT_BLOCK_CACHE_TTL_MS,
+  maxEntries: 200,
+});
+
+const liveMembersCache = new Map<string, ConversationMemberItem[]>();
+const liveDeliveredCache = new Map<string, Map<string, string | null>>();
+
+export function clearReadOptimizationCaches(): void {
+  userProfileCache.clear();
+  peerBlockCache.clear();
+  liveMembersCache.clear();
+  liveDeliveredCache.clear();
+}
+
+export function invalidateCachedUserProfile(uid: string): void {
+  if (!uid) return;
+  userProfileCache.invalidate(uid);
+}
+
+async function getCachedUserProfileRaw(
+  uid: string
+): Promise<Record<string, unknown> | null> {
+  if (!uid) return null;
+  return userProfileCache.getOrFetch(uid, async () => {
+    const snap = await getDoc(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    return snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+  });
+}
+
+async function getCachedPeerBlockedMe(
+  targetUid: string,
+  currentUid: string
+): Promise<boolean> {
+  if (!targetUid || !currentUid || targetUid === currentUid) return false;
+  const key = `${targetUid}:${currentUid}`;
+  return peerBlockCache.getOrFetch(key, async () => {
+    try {
+      const bSnap = await getDoc(doc(db, 'users', targetUid, 'blocks', currentUid));
+      return bSnap.exists();
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Attaches a single live listener ONLY for the currently open direct chat's peer,
+ * keeping online/last-seen/profile updates real-time while eliminating up to 120
+ * background user listeners that previously amplified idle presence heartbeats.
+ */
+export function subscribeActivePeerProfile(
+  peerUid: string,
+  onChange: (profile: PublicProfile | null) => void,
+  flags?: { isContact?: boolean; isBlocked?: boolean }
+): Unsubscribe {
+  if (!peerUid) {
+    return () => undefined;
+  }
+  const path = `users/${peerUid}`;
+  return onSnapshot(
+    doc(db, 'users', peerUid),
+    (snap) => {
+      if (!snap.exists()) {
+        userProfileCache.set(peerUid, null);
+        onChange(null);
+        return;
+      }
+      const raw = snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+      userProfileCache.set(peerUid, raw);
+      onChange(mapUserDocToPublicProfile(peerUid, raw, flags));
+    },
+    (error) => {
+      if (!auth.currentUser) return;
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+  );
+}
 
 function clampStr(val: string | null | undefined, max: number): string {
   return (val ?? '').trim().slice(0, max);
@@ -477,6 +569,8 @@ export async function updateUserProfile(
     // Non-blocking sync; live /users/{uid} subscriptions also update immediately
   }
 
+  invalidateCachedUserProfile(uid);
+
   return {
     ...current,
     displayName,
@@ -528,6 +622,8 @@ export async function updateUserSettings(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/private/settings`);
   }
+
+  invalidateCachedUserProfile(uid);
 
   return next;
 }
@@ -606,6 +702,27 @@ export async function listDiscoverableUsers(
   }
 }
 
+export function subscribeContactIds(
+  uid: string,
+  onChange: (contactIds: Set<string>) => void
+): Unsubscribe {
+  const path = `users/${uid}/contacts`;
+  return onSnapshot(
+    collection(db, 'users', uid, 'contacts'),
+    (snap) => {
+      const next = new Set<string>();
+      for (const d of snap.docs) {
+        next.add(d.id);
+      }
+      onChange(next);
+    },
+    (error) => {
+      if (!auth.currentUser) return;
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
 export function subscribeContacts(
   uid: string,
   onChange: (contacts: PublicProfile[]) => void
@@ -617,13 +734,9 @@ export function subscribeContacts(
       try {
         const profiles = await Promise.all(
           snap.docs.map(async (d) => {
-            const targetSnap = await getDoc(doc(db, 'users', d.id));
-            if (!targetSnap.exists()) return null;
-            return mapUserDocToPublicProfile(
-              targetSnap.id,
-              targetSnap.data() as Record<string, unknown>,
-              { isContact: true }
-            );
+            const raw = await getCachedUserProfileRaw(d.id);
+            if (!raw) return null;
+            return mapUserDocToPublicProfile(d.id, raw, { isContact: true });
           })
         );
         onChange(profiles.filter((p): p is PublicProfile => p !== null));
@@ -679,8 +792,8 @@ export async function ensureContact(
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) return false;
-    const targetSnap = await getDoc(doc(db, 'users', contactUserId));
-    if (!targetSnap.exists()) return false;
+    const targetRaw = await getCachedUserProfileRaw(contactUserId);
+    if (!targetRaw) return false;
     await setDoc(ref, {
       ownerId: uid,
       contactUserId,
@@ -691,6 +804,27 @@ export async function ensureContact(
     // Non-fatal background helper — never interrupt messaging or calling flows
     return false;
   }
+}
+
+export function subscribeBlockIds(
+  uid: string,
+  onChange: (blockedIds: Set<string>) => void
+): Unsubscribe {
+  const path = `users/${uid}/blocks`;
+  return onSnapshot(
+    collection(db, 'users', uid, 'blocks'),
+    (snap) => {
+      const next = new Set<string>();
+      for (const d of snap.docs) {
+        next.add(d.id);
+      }
+      onChange(next);
+    },
+    (error) => {
+      if (!auth.currentUser) return;
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
 }
 
 export function subscribeBlocks(
@@ -704,13 +838,9 @@ export function subscribeBlocks(
       try {
         const profiles = await Promise.all(
           snap.docs.map(async (d) => {
-            const targetSnap = await getDoc(doc(db, 'users', d.id));
-            if (!targetSnap.exists()) return null;
-            return mapUserDocToPublicProfile(
-              targetSnap.id,
-              targetSnap.data() as Record<string, unknown>,
-              { isBlocked: true }
-            );
+            const raw = await getCachedUserProfileRaw(d.id);
+            if (!raw) return null;
+            return mapUserDocToPublicProfile(d.id, raw, { isBlocked: true });
           })
         );
         onChange(profiles.filter((p): p is PublicProfile => p !== null));
@@ -743,6 +873,7 @@ export async function toggleBlock(
     } else {
       await deleteDoc(ref);
     }
+    peerBlockCache.invalidate(`${blockedUserId}:${uid}`);
   } catch (error) {
     handleFirestoreError(error, block ? OperationType.CREATE : OperationType.DELETE, path);
   }
@@ -1030,8 +1161,9 @@ export function subscribeUserConversations(
   const peerBlockedMe = new Map<string, boolean>();
 
   const convUnsubs = new Map<string, Unsubscribe>();
-  const membersUnsubs = new Map<string, Unsubscribe>();
-  const peerUnsubs = new Map<string, Unsubscribe>();
+  const fetchedMembersForConv = new Map<string, number>();
+  const requestedProfiles = new Set<string>();
+  const requestedBlockChecks = new Set<string>();
 
   let disposed = false;
   let emitScheduled = false;
@@ -1046,10 +1178,10 @@ export function subscribeUserConversations(
     for (const [cid, idx] of indexDocs.entries()) {
       const conv = convDocs.get(cid);
       if (!conv) continue;
-      const rawMembers = memberDocs.get(cid) ?? [];
+      const rawMembers = liveMembersCache.get(cid) ?? memberDocs.get(cid) ?? [];
       const type = (idx.type as 'direct' | 'group') || (conv.type as 'direct' | 'group') || 'direct';
       const members: ConversationMemberItem[] = rawMembers.map((m) => {
-        const liveRaw = peerProfiles.get(m.userId);
+        const liveRaw = userProfileCache.get(m.userId) ?? peerProfiles.get(m.userId);
         const groupNickname = type === 'group' ? m.groupNickname ?? null : null;
         if (!liveRaw) {
           const profileDisplayName = m.profileDisplayName || m.displayName;
@@ -1083,12 +1215,12 @@ export function subscribeUserConversations(
           isOnline: m.userId === currentUid ? true : showOnline ? Boolean(liveRaw.isOnline) : false,
         };
       });
-      const deliveredByMember = memberDeliveredMap.get(cid);
+      const deliveredByMember = liveDeliveredCache.get(cid) ?? memberDeliveredMap.get(cid);
       const peerUserId = String(idx.peerUserId || '');
 
       let peerUser: PublicProfile | null = null;
       if (type === 'direct' && peerUserId) {
-        const peerRaw = peerProfiles.get(peerUserId);
+        const peerRaw = userProfileCache.get(peerUserId) ?? peerProfiles.get(peerUserId);
         const memberFallback = members.find((m) => m.userId === peerUserId);
         const blockedByMe = blockedIdsRef.current.has(peerUserId);
         const blockedByPeer = peerBlockedMe.get(peerUserId) ?? false;
@@ -1216,38 +1348,103 @@ export function subscribeUserConversations(
     queueMicrotask(emitNow);
   };
 
-  const ensureUserProfileListener = (targetUid: string, checkBlock: boolean) => {
+  const ensureCachedUserProfile = (targetUid: string, checkBlock: boolean) => {
     if (!targetUid || targetUid === currentUid) return;
-    if (!peerUnsubs.has(targetUid) && peerUnsubs.size < 120) {
-      const pPath = `users/${targetUid}`;
-      peerUnsubs.set(
-        targetUid,
-        onSnapshot(
-          doc(db, 'users', targetUid),
-          (snap) => {
-            if (snap.exists()) {
-              peerProfiles.set(
-                targetUid,
-                snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>
-              );
-              emit();
-            }
-          },
-          (error) => {
-            if (!auth.currentUser) return;
-            handleFirestoreError(error, OperationType.GET, pPath);
+
+    const cachedRaw = userProfileCache.get(targetUid);
+    if (cachedRaw !== undefined) {
+      if (cachedRaw) {
+        peerProfiles.set(targetUid, cachedRaw);
+      }
+    } else if (!requestedProfiles.has(targetUid)) {
+      requestedProfiles.add(targetUid);
+      void getCachedUserProfileRaw(targetUid)
+        .then((raw) => {
+          if (disposed) return;
+          if (raw) {
+            peerProfiles.set(targetUid, raw);
+            emit();
           }
-        )
-      );
+        })
+        .catch(() => {
+          requestedProfiles.delete(targetUid);
+        });
     }
-    if (checkBlock && !peerBlockedMe.has(targetUid)) {
-      getDoc(doc(db, 'users', targetUid, 'blocks', currentUid))
-        .then((bSnap) => {
-          peerBlockedMe.set(targetUid, bSnap.exists());
+
+    if (checkBlock && !requestedBlockChecks.has(targetUid)) {
+      requestedBlockChecks.add(targetUid);
+      void getCachedPeerBlockedMe(targetUid, currentUid)
+        .then((isBlocked) => {
+          if (disposed) return;
+          peerBlockedMe.set(targetUid, isBlocked);
           emit();
         })
         .catch(() => undefined);
     }
+  };
+
+  // Load members once per conversation via getDocs (served from IndexedDB cache when
+  // unchanged) instead of opening N permanent live member listeners across background chats.
+  // The currently open chat maintains its own single live member listener in
+  // subscribeConversationMessages.
+  const loadConversationMembersOnce = (cid: string, memberCountHint: number) => {
+    const prevHint = fetchedMembersForConv.get(cid);
+    if (prevHint !== undefined && prevHint === memberCountHint) return;
+    fetchedMembersForConv.set(cid, memberCountHint);
+
+    void getDocs(collection(db, 'conversations', cid, 'members'))
+      .then((snap) => {
+        if (disposed) return;
+        const deliveredMap = new Map<string, string | null>();
+        const items: ConversationMemberItem[] = snap.docs.map((d) => {
+          const m = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+          deliveredMap.set(d.id, toOptionalIso(m.lastDeliveredAt));
+          if (d.id !== currentUid) {
+            ensureCachedUserProfile(d.id, false);
+          }
+          const peerRaw = peerProfiles.get(d.id) ?? userProfileCache.get(d.id) ?? undefined;
+          const showOnline = peerRaw ? peerRaw.showOnline !== false : true;
+          const showLastSeen = peerRaw ? peerRaw.showLastSeen !== false : true;
+          const profileDisplayName = String((peerRaw?.displayName ?? m.displayName) || 'User');
+          const rawGroupNickname =
+            typeof m.groupNickname === 'string' && m.groupNickname.trim()
+              ? m.groupNickname.trim()
+              : null;
+          return {
+            userId: d.id,
+            username: String((peerRaw?.username ?? m.username) || 'user'),
+            displayName: rawGroupNickname || profileDisplayName,
+            profileDisplayName,
+            groupNickname: rawGroupNickname,
+            avatarUrl:
+              peerRaw !== undefined
+                ? peerRaw.avatarUrl
+                  ? String(peerRaw.avatarUrl)
+                  : null
+                : m.avatarUrl
+                  ? String(m.avatarUrl)
+                  : null,
+            bio: peerRaw ? String(peerRaw.bio || '') : '',
+            role: (m.role as MemberRole) || 'member',
+            joinedAt: toIso(m.joinedAt),
+            lastReadAt: toOptionalIso(m.lastReadAt),
+            lastSeenAt: showLastSeen && peerRaw ? toOptionalIso(peerRaw.lastSeenAt) : null,
+            isOnline:
+              d.id === currentUid
+                ? true
+                : showOnline && peerRaw
+                  ? Boolean(peerRaw.isOnline)
+                  : false,
+          };
+        });
+        memberDocs.set(cid, items);
+        memberDeliveredMap.set(cid, deliveredMap);
+        emit();
+      })
+      .catch(() => {
+        // Non-fatal soft fallback for background conversation member list
+        fetchedMembersForConv.delete(cid);
+      });
   };
 
   const ensureConversationListeners = (cid: string, peerUserId: string) => {
@@ -1260,8 +1457,17 @@ export function subscribeUserConversations(
           { includeMetadataChanges: true },
           (snap) => {
             if (snap.exists()) {
-              convDocs.set(cid, snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>);
+              const convData = snap.data({ serverTimestamps: 'estimate' }) as Record<
+                string,
+                unknown
+              >;
+              convDocs.set(cid, convData);
               convPending.set(cid, snap.metadata.hasPendingWrites);
+              const countHint =
+                typeof convData.memberCount === 'number' && Number.isFinite(convData.memberCount)
+                  ? convData.memberCount
+                  : 0;
+              loadConversationMembersOnce(cid, countHint);
               emit();
             }
           },
@@ -1273,69 +1479,8 @@ export function subscribeUserConversations(
       );
     }
 
-    if (!membersUnsubs.has(cid)) {
-      const mPath = `conversations/${cid}/members`;
-      membersUnsubs.set(
-        cid,
-        onSnapshot(
-          collection(db, 'conversations', cid, 'members'),
-          (snap) => {
-            const deliveredMap = new Map<string, string | null>();
-            const items: ConversationMemberItem[] = snap.docs.map((d) => {
-              const m = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
-              deliveredMap.set(d.id, toOptionalIso(m.lastDeliveredAt));
-              if (d.id !== currentUid) {
-                ensureUserProfileListener(d.id, false);
-              }
-              const peerRaw = peerProfiles.get(d.id);
-              const showOnline = peerRaw ? peerRaw.showOnline !== false : true;
-              const showLastSeen = peerRaw ? peerRaw.showLastSeen !== false : true;
-              const profileDisplayName = String((peerRaw?.displayName ?? m.displayName) || 'User');
-              const rawGroupNickname =
-                typeof m.groupNickname === 'string' && m.groupNickname.trim()
-                  ? m.groupNickname.trim()
-                  : null;
-              return {
-                userId: d.id,
-                username: String((peerRaw?.username ?? m.username) || 'user'),
-                displayName: rawGroupNickname || profileDisplayName,
-                profileDisplayName,
-                groupNickname: rawGroupNickname,
-                avatarUrl:
-                  peerRaw !== undefined
-                    ? peerRaw.avatarUrl
-                      ? String(peerRaw.avatarUrl)
-                      : null
-                    : m.avatarUrl
-                      ? String(m.avatarUrl)
-                      : null,
-                bio: peerRaw ? String(peerRaw.bio || '') : '',
-                role: (m.role as MemberRole) || 'member',
-                joinedAt: toIso(m.joinedAt),
-                lastReadAt: toOptionalIso(m.lastReadAt),
-                lastSeenAt: showLastSeen && peerRaw ? toOptionalIso(peerRaw.lastSeenAt) : null,
-                isOnline:
-                  d.id === currentUid
-                    ? true
-                    : showOnline && peerRaw
-                      ? Boolean(peerRaw.isOnline)
-                      : false,
-              };
-            });
-            memberDocs.set(cid, items);
-            memberDeliveredMap.set(cid, deliveredMap);
-            emit();
-          },
-          (error) => {
-            if (!auth.currentUser) return;
-            handleFirestoreError(error, OperationType.LIST, mPath);
-          }
-        )
-      );
-    }
-
     if (peerUserId) {
-      ensureUserProfileListener(peerUserId, true);
+      ensureCachedUserProfile(peerUserId, true);
     }
   };
 
@@ -1358,10 +1503,9 @@ export function subscribeUserConversations(
           convPending.delete(existingId);
           memberDocs.delete(existingId);
           memberDeliveredMap.delete(existingId);
+          fetchedMembersForConv.delete(existingId);
           convUnsubs.get(existingId)?.();
           convUnsubs.delete(existingId);
-          membersUnsubs.get(existingId)?.();
-          membersUnsubs.delete(existingId);
         }
       }
       emit();
@@ -1376,8 +1520,6 @@ export function subscribeUserConversations(
     disposed = true;
     unsubIndex();
     for (const u of convUnsubs.values()) u();
-    for (const u of membersUnsubs.values()) u();
-    for (const u of peerUnsubs.values()) u();
   };
 }
 
@@ -1386,7 +1528,8 @@ export function subscribeConversationMessages(
   currentUid: string,
   clearedBefore: string | null,
   messageLimit: number,
-  onChange: (messages: MessageItem[], hasMore: boolean) => void
+  onChange: (messages: MessageItem[], hasMore: boolean) => void,
+  onMembersChange?: (members: ConversationMemberItem[]) => void
 ): Unsubscribe {
   let rawMessageDocs: Array<{ id: string; data: Record<string, unknown>; pending: boolean }> = [];
   let rawReactions: Array<Record<string, unknown>> = [];
@@ -1557,8 +1700,12 @@ export function subscribeConversationMessages(
   );
 
   const reactPath = `conversations/${conversationId}/reactions`;
-  const unsubReact = onSnapshot(
+  const reactQuery = query(
     collection(db, 'conversations', conversationId, 'reactions'),
+    limit(150)
+  );
+  const unsubReact = onSnapshot(
+    reactQuery,
     (snap) => {
       rawReactions = snap.docs.map((d) => d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>);
       scheduleEmit();
@@ -1577,6 +1724,49 @@ export function subscribeConversationMessages(
         id: d.id,
         data: d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
       }));
+      const deliveredMap = new Map<string, string | null>();
+      const mappedMembers: ConversationMemberItem[] = memberDocs.map(({ id, data: m }) => {
+        deliveredMap.set(id, toOptionalIso(m.lastDeliveredAt));
+        const peerRaw = userProfileCache.get(id) ?? undefined;
+        const showOnline = peerRaw ? peerRaw.showOnline !== false : true;
+        const showLastSeen = peerRaw ? peerRaw.showLastSeen !== false : true;
+        const profileDisplayName = String((peerRaw?.displayName ?? m.displayName) || 'User');
+        const rawGroupNickname =
+          typeof m.groupNickname === 'string' && m.groupNickname.trim()
+            ? m.groupNickname.trim()
+            : null;
+        return {
+          userId: id,
+          username: String((peerRaw?.username ?? m.username) || 'user'),
+          displayName: rawGroupNickname || profileDisplayName,
+          profileDisplayName,
+          groupNickname: rawGroupNickname,
+          avatarUrl:
+            peerRaw !== undefined
+              ? peerRaw.avatarUrl
+                ? String(peerRaw.avatarUrl)
+                : null
+              : m.avatarUrl
+                ? String(m.avatarUrl)
+                : null,
+          bio: peerRaw ? String(peerRaw.bio || '') : '',
+          role: (m.role as MemberRole) || 'member',
+          joinedAt: toIso(m.joinedAt),
+          lastReadAt: toOptionalIso(m.lastReadAt),
+          lastSeenAt: showLastSeen && peerRaw ? toOptionalIso(peerRaw.lastSeenAt) : null,
+          isOnline:
+            id === currentUid
+              ? true
+              : showOnline && peerRaw
+                ? Boolean(peerRaw.isOnline)
+                : false,
+        };
+      });
+      liveMembersCache.set(conversationId, mappedMembers);
+      liveDeliveredCache.set(conversationId, deliveredMap);
+      if (onMembersChange) {
+        onMembersChange(mappedMembers);
+      }
       scheduleEmit();
     },
     (error) => {
@@ -2103,8 +2293,12 @@ export function subscribeTypingIndicators(
   onChange: (typingUserNames: string[]) => void
 ): Unsubscribe {
   const path = `conversations/${conversationId}/typing`;
-  return onSnapshot(
+  const typingQuery = query(
     collection(db, 'conversations', conversationId, 'typing'),
+    limit(10)
+  );
+  return onSnapshot(
+    typingQuery,
     (snap) => {
       const now = Date.now();
       const names: string[] = [];
@@ -2228,7 +2422,8 @@ export function subscribeCallSignals(
   const path = `conversations/${conversationId}/calls`;
   const callsQuery = query(
     collection(db, 'conversations', conversationId, 'calls'),
-    where('targetUserId', '==', currentUid)
+    where('targetUserId', '==', currentUid),
+    limit(25)
   );
 
   const unsub = onSnapshot(

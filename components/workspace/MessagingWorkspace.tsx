@@ -44,9 +44,10 @@ import {
   setTypingIndicator,
   softDeleteMessage,
   submitAbuseReport,
-  subscribeBlocks,
+  subscribeActivePeerProfile,
+  subscribeBlockIds,
   subscribeCallSignals,
-  subscribeContacts,
+  subscribeContactIds,
   subscribeConversationMessages,
   subscribeTypingIndicators,
   subscribeUserConversations,
@@ -56,6 +57,10 @@ import {
   updateConversationPrefs,
   updateGroupMemberNickname,
 } from '@/lib/firebase/messaging';
+import {
+  filterCallableConversationIds,
+  shouldMarkInitialConversationDelivered,
+} from '@/lib/firebase/read-optimization';
 import { copyFirestoreAttachmentToConversation } from '@/lib/firebase/attachments';
 import {
   buildTabAlertTitle,
@@ -66,6 +71,7 @@ import {
   playMentionAlertSound,
   playMessageAlertSound,
   shouldShowBackgroundNotification,
+  shouldTreatConversationMessageAsNewAlert,
   showDesktopNotification,
   unlockAlertAudio,
 } from '@/lib/messaging/alerts';
@@ -105,7 +111,7 @@ interface MessagingWorkspaceProps {
   initialTab?: string;
 }
 
-const DEFAULT_MSG_LIMIT = 40;
+const DEFAULT_MSG_LIMIT = 30;
 
 export function MessagingWorkspace({
   initialUser,
@@ -184,6 +190,7 @@ export function MessagingWorkspace({
   const playedMentionSoundIdsRef = useRef<Set<string>>(new Set());
   const callSignalUnsubsRef = useRef<Map<string, () => void>>(new Map());
   const initialConvSyncDoneRef = useRef(false);
+  const sessionStartedAtRef = useRef<number>(0);
   const pendingSelectConvRef = useRef<{ id: string; type: 'direct' | 'group' } | null>(null);
 
   const triggerMentionSoundOnce = useCallback((msgId: string) => {
@@ -465,8 +472,10 @@ export function MessagingWorkspace({
 
   // Subscribe to contacts, blocks, and conversations in Firestore
   useEffect(() => {
-    const unsubContacts = subscribeContacts(user.id, (list) => {
-      const nextSet = new Set(list.map((c) => c.id));
+    sessionStartedAtRef.current = Date.now();
+    initialConvSyncDoneRef.current = false;
+    lastSeenMsgIdByConvRef.current.clear();
+    const unsubContacts = subscribeContactIds(user.id, (nextSet) => {
       contactIdsRef.current = nextSet;
       dismissedAutoContactsRef.current = loadDismissedAutoContacts(user.id);
       contactsLoadedRef.current = true;
@@ -485,8 +494,8 @@ export function MessagingWorkspace({
         )
       );
     });
-    const unsubBlocks = subscribeBlocks(user.id, (list) => {
-      blockedIdsRef.current = new Set(list.map((b) => b.id));
+    const unsubBlocks = subscribeBlockIds(user.id, (nextSet) => {
+      blockedIdsRef.current = nextSet;
     });
     const unsubConvs = subscribeUserConversations(
       user.id,
@@ -525,7 +534,13 @@ export function MessagingWorkspace({
 
           if (!initialConvSyncDoneRef.current) {
             if (
-              lm.senderId !== user.id &&
+              shouldMarkInitialConversationDelivered({
+                currentUserId: user.id,
+                lastMessageSenderId: lm.senderId,
+                lastMessageCreatedAt: lm.createdAt,
+                lastReadAt: c.lastReadAt,
+                unreadCount: c.unreadCount,
+              }) &&
               lastMarkedDeliveredMsgIdByConvRef.current.get(c.id) !== lm.id
             ) {
               lastMarkedDeliveredMsgIdByConvRef.current.set(c.id, lm.id);
@@ -546,6 +561,21 @@ export function MessagingWorkspace({
               }
               autoSaveContactsRef.current(incomingTargets, { forceOnActiveInteraction: true });
             }
+
+            if (
+              !shouldTreatConversationMessageAsNewAlert({
+                initialSyncDone: initialConvSyncDoneRef.current,
+                previousMessageId: prevLastId,
+                currentMessageId: lm.id,
+                senderId: lm.senderId,
+                currentUserId: user.id,
+                messageCreatedAtIso: lm.createdAt,
+                sessionStartedAtMs: sessionStartedAtRef.current,
+              })
+            ) {
+              continue;
+            }
+
             const isTabVisible =
               typeof document === 'undefined' || document.visibilityState === 'visible';
             const isWindowFocused =
@@ -596,14 +626,6 @@ export function MessagingWorkspace({
                 }
               }
 
-              if (s.notificationPreferences.inApp) {
-                pushToast({
-                  title: notifTitle,
-                  description: notifBody,
-                  tone: 'info',
-                });
-              }
-
               if (isAwayFromTab) {
                 setBackgroundUnreadCount((n) => n + 1);
                 setLatestBgSender(lm.senderName);
@@ -641,7 +663,7 @@ export function MessagingWorkspace({
       unsubBlocks();
       unsubConvs();
     };
-  }, [user.id, pushToast, triggerMentionSoundOnce]);
+  }, [user.id, triggerMentionSoundOnce]);
 
   // Auto-add peers from existing conversations where messages have been exchanged
   useEffect(() => {
@@ -732,6 +754,19 @@ export function MessagingWorkspace({
             autoSaveContactsRef.current(msgSenders, { forceOnActiveInteraction: false });
           }
         }
+      },
+      (liveMembers) => {
+        setConversations((prev) =>
+          prev.map((c) => {
+            if (c.id !== activeConvId) return c;
+            const myMember = liveMembers.find((m) => m.userId === user.id);
+            return {
+              ...c,
+              members: liveMembers,
+              myRole: myMember?.role || c.myRole,
+            };
+          })
+        );
       }
     );
 
@@ -765,11 +800,50 @@ export function MessagingWorkspace({
     };
   }, [activeConvId, activeClearedBefore, activeLimit, user.id, triggerMentionSoundOnce]);
 
-  // Incrementally maintain persistent WebRTC call listeners across ALL user conversations
-  // (sorted key ensures sidebar reordering NEVER tears down call listeners)
+  // Attach a single live profile listener ONLY for the active direct chat's peer
+  // so online/last-seen stays real-time in the open conversation without 120 background listeners.
+  const activeDirectPeerId =
+    activeConversation?.type === 'direct' ? activeConversation.peerUser?.id ?? null : null;
+
+  useEffect(() => {
+    if (!activeDirectPeerId || activeDirectPeerId === user.id) return;
+    return subscribeActivePeerProfile(
+      activeDirectPeerId,
+      (livePeer) => {
+        if (!livePeer) return;
+        setConversations((prev) =>
+          prev.map((c) => {
+            if (c.type !== 'direct' || c.peerUser?.id !== activeDirectPeerId) return c;
+            return {
+              ...c,
+              title: livePeer.displayName || c.title,
+              avatarUrl: livePeer.avatarUrl,
+              peerUser: {
+                ...livePeer,
+                isContact: contactIdsRef.current.has(activeDirectPeerId),
+                isBlocked: c.peerUser.isBlocked || blockedIdsRef.current.has(activeDirectPeerId),
+              },
+            };
+          })
+        );
+      },
+      {
+        isContact: contactIdsRef.current.has(activeDirectPeerId),
+        isBlocked: blockedIdsRef.current.has(activeDirectPeerId),
+      }
+    );
+  }, [activeDirectPeerId, user.id]);
+
+  // Incrementally maintain persistent WebRTC call listeners for recent DIRECT conversations only
+  // (groups do not support 1-on-1 calls; sorted key avoids listener churn on sidebar reorder)
   const stableConversationIdsKey = useMemo(
-    () => buildStableConversationIdsKey(conversations.map((c) => c.id)),
-    [conversations]
+    () =>
+      buildStableConversationIdsKey(
+        filterCallableConversationIds(conversations, {
+          activeConversationId: activeConvId,
+        })
+      ),
+    [conversations, activeConvId]
   );
 
   useEffect(() => {

@@ -587,7 +587,7 @@ export function MessageList({
                     {/* Bubble */}
                     <div
                       data-mentioned-me={isMentioningMe ? 'true' : undefined}
-                      className={`relative min-w-0 max-w-full px-3.5 py-2 text-[14.5px] leading-[1.48] break-words ${bubbleRadius} ${
+                      className={`kestrel-chat-bubble relative min-w-0 max-w-full px-[var(--chat-bubble-px)] py-[var(--chat-bubble-py)] text-[length:var(--chat-font-size)] leading-[1.48] break-words ${bubbleRadius} ${
                         isDeleted
                           ? 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-muted)] italic'
                           : isOwn

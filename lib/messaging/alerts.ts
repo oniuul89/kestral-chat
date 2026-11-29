@@ -893,3 +893,43 @@ export function showDesktopNotification(
     }
   };
 }
+
+export interface ConversationMessageAlertInput {
+  initialSyncDone: boolean;
+  previousMessageId: string | undefined;
+  currentMessageId: string;
+  senderId: string;
+  currentUserId: string;
+  messageCreatedAtIso?: string | null;
+  sessionStartedAtMs: number;
+  freshWindowMs?: number;
+}
+
+/**
+ * Determines whether a conversation's latest message snapshot represents a genuinely new
+ * real-time incoming message rather than an existing conversation hydrating asynchronously
+ * during page load/refresh.
+ */
+export function shouldTreatConversationMessageAsNewAlert(
+  input: ConversationMessageAlertInput
+): boolean {
+  if (!input.currentMessageId || input.senderId === input.currentUserId) {
+    return false;
+  }
+  if (!input.initialSyncDone) {
+    return false;
+  }
+  if (input.previousMessageId !== undefined) {
+    return input.previousMessageId !== input.currentMessageId;
+  }
+  if (!input.messageCreatedAtIso) {
+    return false;
+  }
+  const msgMs = Date.parse(input.messageCreatedAtIso);
+  if (!Number.isFinite(msgMs)) {
+    return false;
+  }
+  const skewGraceMs = input.freshWindowMs ?? 5000;
+  return msgMs >= input.sessionStartedAtMs - skewGraceMs;
+}
+

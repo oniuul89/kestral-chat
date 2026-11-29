@@ -12,6 +12,7 @@ import {
   generateRingbackWavBytes,
   generateRingtoneWavBytes,
   shouldShowBackgroundNotification,
+  shouldTreatConversationMessageAsNewAlert,
 } from './alerts';
 
 function readAscii(bytes: Uint8Array, offset: number, length: number): string {
@@ -219,5 +220,92 @@ test('classifyHostEnvironment distinguishes private dev previews from public dom
   assert.equal(classifyHostEnvironment('kestrel-chat.vercel.app'), 'public-domain');
   assert.equal(classifyHostEnvironment('chat.example.com'), 'public-domain');
 });
+
+test('shouldTreatConversationMessageAsNewAlert suppresses historical hydration after refresh while allowing live new messages', () => {
+  const sessionStart = Date.parse('2026-11-29T10:00:00.000Z');
+
+  // Never alerts during initial sync
+  assert.equal(
+    shouldTreatConversationMessageAsNewAlert({
+      initialSyncDone: false,
+      previousMessageId: undefined,
+      currentMessageId: 'm1',
+      senderId: 'alice',
+      currentUserId: 'me',
+      messageCreatedAtIso: '2026-11-29T10:00:01.000Z',
+      sessionStartedAtMs: sessionStart,
+    }),
+    false
+  );
+
+  // Never alerts when an existing conversation finishes loading asynchronously on page refresh
+  assert.equal(
+    shouldTreatConversationMessageAsNewAlert({
+      initialSyncDone: true,
+      previousMessageId: undefined,
+      currentMessageId: 'old-msg-1',
+      senderId: 'alice',
+      currentUserId: 'me',
+      messageCreatedAtIso: '2026-11-29T09:50:00.000Z',
+      sessionStartedAtMs: sessionStart,
+    }),
+    false
+  );
+
+  // Alerts when a brand-new conversation arrives live after session start
+  assert.equal(
+    shouldTreatConversationMessageAsNewAlert({
+      initialSyncDone: true,
+      previousMessageId: undefined,
+      currentMessageId: 'brand-new-1',
+      senderId: 'alice',
+      currentUserId: 'me',
+      messageCreatedAtIso: '2026-11-29T10:00:04.000Z',
+      sessionStartedAtMs: sessionStart,
+    }),
+    true
+  );
+
+  // Alerts when an already-loaded conversation receives a newer message from another user
+  assert.equal(
+    shouldTreatConversationMessageAsNewAlert({
+      initialSyncDone: true,
+      previousMessageId: 'm1',
+      currentMessageId: 'm2',
+      senderId: 'alice',
+      currentUserId: 'me',
+      messageCreatedAtIso: '2026-11-29T09:00:00.000Z',
+      sessionStartedAtMs: sessionStart,
+    }),
+    true
+  );
+
+  // Never alerts for own messages or unchanged message IDs
+  assert.equal(
+    shouldTreatConversationMessageAsNewAlert({
+      initialSyncDone: true,
+      previousMessageId: 'm1',
+      currentMessageId: 'm2',
+      senderId: 'me',
+      currentUserId: 'me',
+      messageCreatedAtIso: '2026-11-29T10:00:04.000Z',
+      sessionStartedAtMs: sessionStart,
+    }),
+    false
+  );
+  assert.equal(
+    shouldTreatConversationMessageAsNewAlert({
+      initialSyncDone: true,
+      previousMessageId: 'm2',
+      currentMessageId: 'm2',
+      senderId: 'alice',
+      currentUserId: 'me',
+      messageCreatedAtIso: '2026-11-29T10:00:04.000Z',
+      sessionStartedAtMs: sessionStart,
+    }),
+    false
+  );
+});
+
 
 

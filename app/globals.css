@@ -16,6 +16,9 @@
   --status-online: #059669;
   --status-warning: #D97706;
   --status-danger: #DC2626;
+  --chat-font-size: 14.5px;
+  --chat-bubble-px: 14px;
+  --chat-bubble-py: 8px;
 }
 
 .dark {
@@ -33,6 +36,23 @@
   --status-online: #10B981;
   --status-warning: #F59E0B;
   --status-danger: #EF4444;
+}
+
+html[data-chat-scale="small"] {
+  --chat-font-size: 13px;
+}
+
+html[data-chat-scale="large"] {
+  --chat-font-size: 16px;
+}
+
+html[data-chat-density="compact"] {
+  --chat-bubble-px: 11px;
+  --chat-bubble-py: 5px;
+}
+
+html[data-bubble-style="crisp"] .kestrel-chat-bubble {
+  border-radius: 8px !important;
 }
 
 @layer base {

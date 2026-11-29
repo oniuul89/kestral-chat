@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { UserAvatar } from '@/components/ui/UserAvatar';
+import { useTheme } from '@/components/providers/ThemeProvider';
 import { formatDuration, formatFileSize } from '@/lib/messaging/formatters';
 import { MAX_INLINE_DATA_URL_BYTES } from '@/lib/messaging/attachments';
 import { uploadConversationAttachment } from '@/lib/firebase/attachments';
@@ -24,6 +25,7 @@ import {
   findActiveMentionTrigger,
   insertMentionAtTrigger,
 } from '@/lib/messaging/mentions';
+import { shouldSubmitComposerOnKeyDown } from '@/lib/messaging/preferences';
 import type {
   AttachmentItem,
   ConversationMemberItem,
@@ -85,6 +87,7 @@ export function MessageComposer({
   onTypingSignal,
   onNotifyError,
 }: MessageComposerProps) {
+  const { prefs } = useTheme();
   const [text, setText] = useState(() => editingMessage?.body ?? '');
   const [cursorPos, setCursorPos] = useState<number>(() => (editingMessage?.body ?? '').length);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -166,13 +169,17 @@ export function MessageComposer({
         }
       }
       const now = Date.now();
-      if (value.trim().length > 0 && now - lastTypingSentRef.current > 2400) {
+      if (
+        prefs.showTypingToOthers &&
+        value.trim().length > 0 &&
+        now - lastTypingSentRef.current > 2400
+      ) {
         lastTypingSentRef.current = now;
         isTypingActiveRef.current = true;
         onTypingSignal(true);
       }
       if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
-      if (value.trim().length === 0) {
+      if (value.trim().length === 0 || !prefs.showTypingToOthers) {
         if (isTypingActiveRef.current) {
           isTypingActiveRef.current = false;
           onTypingSignal(false);
@@ -186,7 +193,7 @@ export function MessageComposer({
         }
       }, 2800);
     },
-    [dismissedMentionAt, onTypingSignal]
+    [dismissedMentionAt, onTypingSignal, prefs.showTypingToOthers]
   );
 
   const handleSelectMention = (username: string) => {
@@ -862,12 +869,20 @@ export function MessageComposer({
                   return;
                 }
               }
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (shouldSubmitComposerOnKeyDown(e, prefs.sendKey)) {
                 e.preventDefault();
                 void handleSubmit();
               }
             }}
-            placeholder={isGroup ? 'Write a message… Type @ to mention' : 'Write a message…'}
+            placeholder={
+              prefs.sendKey === 'mod-enter'
+                ? isGroup
+                  ? 'Write a message… (Ctrl+Enter to send · @ to mention)'
+                  : 'Write a message… (Ctrl+Enter to send)'
+                : isGroup
+                  ? 'Write a message… Type @ to mention'
+                  : 'Write a message…'
+            }
             aria-label="Message input"
             className="flex-1 min-h-[42px] max-h-[144px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 focus:border-[var(--accent-primary)] resize-none leading-snug"
           />
