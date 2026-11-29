@@ -23,6 +23,7 @@ import {
 } from '@/components/providers/FirebaseProvider';
 import { resolvedAuthDomain } from '@/lib/firebase/client';
 import { isSameOriginAuthDomain } from '@/lib/firebase/auth-helpers';
+import { isAuthorizedAdminEmail } from '@/lib/admin/analytics';
 import { isRunningInIframe } from '@/lib/messaging/alerts';
 
 export type AuthMode = 'signin' | 'signup' | 'forgot' | 'verify' | 'reset';
@@ -219,6 +220,10 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
     }
     if (!trimmedEmail || !trimmedEmail.includes('@')) {
       setError('Please enter a valid Gmail or email address.');
+      return;
+    }
+    if (isAuthorizedAdminEmail(trimmedEmail)) {
+      setError('This email address is reserved and cannot be registered here.');
       return;
     }
     if (password.length < 6) {

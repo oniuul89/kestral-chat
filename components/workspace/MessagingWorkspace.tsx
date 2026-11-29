@@ -1125,6 +1125,7 @@ export function MessagingWorkspace({
             />
           ) : effectiveTab === 'settings' ? (
             <SettingsView
+              key={user.id}
               user={user}
               settings={settings}
               onUserUpdated={(nextUser) => {

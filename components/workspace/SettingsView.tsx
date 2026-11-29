@@ -1,19 +1,24 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   Camera,
+  Check,
+  Crop,
   ExternalLink,
   Loader2,
   LogOut,
   Monitor,
   Moon,
+  RotateCcw,
   ShieldCheck,
   Sun,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { UserAvatar } from '@/components/ui/UserAvatar';
+import { AvatarCropperModal } from '@/components/ui/AvatarCropperModal';
 import { PWAInstallButton } from '@/components/pwa/PWAInstallButton';
 import { useTheme } from '@/components/providers/ThemeProvider';
 import {
@@ -22,7 +27,7 @@ import {
   updateUserProfile,
   updateUserSettings,
 } from '@/lib/firebase/messaging';
-import { processAvatarImageFile } from '@/lib/messaging/avatar';
+import { validateAvatarFileInput } from '@/lib/messaging/avatar';
 import {
   classifyHostEnvironment,
   getNotificationEnvStatus,
@@ -61,7 +66,13 @@ export function SettingsView({
   const [bio, setBio] = useState(user.bio);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(user.avatarUrl);
   const [savingProfile, setSavingProfile] = useState(false);
-  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [savingAvatar, setSavingAvatar] = useState(false);
+  const [dragOverAvatar, setDragOverAvatar] = useState(false);
+
+  // Interactive Avatar Cropper / Positioner modal state
+  const [cropperOpen, setCropperOpen] = useState(false);
+  const [cropperFile, setCropperFile] = useState<File | null>(null);
+  const [cropperDataUrl, setCropperDataUrl] = useState<string | null>(null);
 
   const [notifEnvStatus, setNotifEnvStatus] = useState<NotificationEnvStatus>(() =>
     getNotificationEnvStatus()
@@ -95,39 +106,83 @@ export function SettingsView({
     };
   }, []);
 
-  const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const cleanedUsername = useMemo(() => normalizeUsernameInput(username), [username]);
+  const displayNameTrimmed = displayName.trim();
+  const isNameValid = displayNameTrimmed.length >= 2 && displayNameTrimmed.length <= BLUEPRINT_LIMITS.DISPLAY_NAME_MAX;
+  const isUsernameValid = BLUEPRINT_LIMITS.USERNAME_REGEX.test(cleanedUsername);
+
+  const hasProfileChanges =
+    displayNameTrimmed !== user.displayName.trim() ||
+    cleanedUsername !== user.username ||
+    bio.trim() !== (user.bio || '').trim();
+
+  const canRepositionCurrentPhoto = Boolean(avatarUrl && avatarUrl.startsWith('data:image/'));
+
+  const openCropperForFile = (file: File) => {
+    const err = validateAvatarFileInput(file);
+    if (err) {
+      onNotify(err, 'error');
+      return;
+    }
+    setCropperDataUrl(null);
+    setCropperFile(file);
+    setCropperOpen(true);
+  };
+
+  const handleAvatarInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setUploadingAvatar(true);
+    openCropperForFile(file);
+  };
+
+  const handleAvatarDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragOverAvatar(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    openCropperForFile(file);
+  };
+
+  const handleOpenRepositionExisting = () => {
+    if (!canRepositionCurrentPhoto || !avatarUrl) return;
+    setCropperFile(null);
+    setCropperDataUrl(avatarUrl);
+    setCropperOpen(true);
+  };
+
+  const handleConfirmCroppedAvatar = async (croppedDataUrl: string) => {
+    setSavingAvatar(true);
     try {
-      const dataUrl = await processAvatarImageFile(file);
       const updated = await updateUserProfile(user.id, user, {
-        displayName: displayName.trim() || user.displayName,
-        username: normalizeUsernameInput(username || user.username),
+        displayName: isNameValid ? displayNameTrimmed : user.displayName,
+        username: isUsernameValid ? cleanedUsername : user.username,
         bio,
-        avatarUrl: dataUrl,
+        avatarUrl: croppedDataUrl,
       });
       setAvatarUrl(updated.avatarUrl);
       onUserUpdated(updated);
+      setCropperOpen(false);
+      setCropperFile(null);
+      setCropperDataUrl(null);
       onNotify('Profile photo updated', 'success');
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Could not update profile photo',
+        err instanceof Error ? err.message : 'Could not save profile photo',
         'error'
       );
     } finally {
-      setUploadingAvatar(false);
+      setSavingAvatar(false);
     }
   };
 
   const handleRemoveAvatar = async () => {
-    if (!avatarUrl || uploadingAvatar) return;
-    setUploadingAvatar(true);
+    if (!avatarUrl || savingAvatar) return;
+    setSavingAvatar(true);
     try {
       const updated = await updateUserProfile(user.id, user, {
-        displayName: displayName.trim() || user.displayName,
-        username: normalizeUsernameInput(username || user.username),
+        displayName: isNameValid ? displayNameTrimmed : user.displayName,
+        username: isUsernameValid ? cleanedUsername : user.username,
         bio,
         avatarUrl: null,
       });
@@ -140,22 +195,39 @@ export function SettingsView({
         'error'
       );
     } finally {
-      setUploadingAvatar(false);
+      setSavingAvatar(false);
     }
+  };
+
+  const handleResetProfileForm = () => {
+    setDisplayName(user.displayName);
+    setUsername(user.username);
+    setBio(user.bio);
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isNameValid) {
+      onNotify('Display name must be at least 2 characters.', 'error');
+      return;
+    }
+    if (!isUsernameValid) {
+      onNotify('Username must be 3–24 lowercase letters, numbers, or underscores.', 'error');
+      return;
+    }
     setSavingProfile(true);
     try {
       const updated = await updateUserProfile(user.id, user, {
-        displayName,
-        username: normalizeUsernameInput(username),
+        displayName: displayNameTrimmed,
+        username: cleanedUsername,
         bio,
         avatarUrl,
       });
+      setDisplayName(updated.displayName);
+      setUsername(updated.username);
+      setBio(updated.bio);
       onUserUpdated(updated);
-      onNotify('Profile updated', 'success');
+      onNotify('Profile saved', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not update profile', 'error');
     } finally {
@@ -272,10 +344,10 @@ export function SettingsView({
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h1 className="font-display text-2xl font-bold text-[var(--text-primary)]">
-              Settings &amp; Preferences
+              Profile &amp; Settings
             </h1>
             <p className="mt-1 text-sm text-[var(--text-secondary)]">
-              Manage your profile, appearance, notifications, and privacy.
+              Customize your profile photo, display name, username, bio, and workspace preferences.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -296,82 +368,138 @@ export function SettingsView({
           </div>
         </div>
 
-        {/* Profile Form */}
-        <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-5 sm:p-6 space-y-5">
-          <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
-            Profile Identity
-          </h2>
+        {/* Profile Studio Section */}
+        <section
+          aria-label="Profile Identity"
+          className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden"
+        >
+          {/* Live Profile Header & Drag-and-Drop Photo Zone */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOverAvatar(true);
+            }}
+            onDragLeave={() => setDragOverAvatar(false)}
+            onDrop={handleAvatarDrop}
+            className={`p-5 sm:p-6 border-b border-[var(--border-hairline)] transition-colors ${
+              dragOverAvatar
+                ? 'bg-[var(--accent-soft)]'
+                : 'bg-[var(--bg-workspace)]'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+              <div className="flex items-center gap-4 min-w-0 flex-1">
+                <button
+                  type="button"
+                  onClick={() => avatarInputRef.current?.click()}
+                  disabled={savingAvatar}
+                  aria-label="Upload and position profile photo"
+                  title="Upload and position profile photo"
+                  className="relative group rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] disabled:opacity-60 shrink-0"
+                >
+                  <UserAvatar
+                    name={displayNameTrimmed || user.displayName}
+                    avatarUrl={avatarUrl}
+                    size="xl"
+                    isOnline={settings.privacyPreferences.showOnline}
+                  />
+                  <span className="absolute inset-0 rounded-full bg-black/45 text-white opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                    <Camera className="w-5 h-5" aria-hidden="true" />
+                  </span>
+                  <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--accent-primary)] text-white flex items-center justify-center ring-2 ring-[var(--bg-workspace)] shadow-xs">
+                    {savingAvatar ? (
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Camera className="w-3 h-3" aria-hidden="true" />
+                    )}
+                  </span>
+                </button>
 
-          <form onSubmit={handleSaveProfile} className="space-y-4">
-            <div className="flex flex-wrap items-center gap-4">
-              <button
-                type="button"
-                onClick={() => avatarInputRef.current?.click()}
-                disabled={uploadingAvatar}
-                aria-label="Change profile photo"
-                title="Change profile photo"
-                className="relative group rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] disabled:opacity-60"
-              >
-                <UserAvatar name={displayName || user.displayName} avatarUrl={avatarUrl} size="xl" />
-                <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[var(--accent-primary)] text-white flex items-center justify-center ring-2 ring-[var(--bg-canvas)] shadow-xs group-hover:scale-105 transition-transform">
-                  {uploadingAvatar ? (
-                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                <div className="min-w-0 space-y-0.5">
+                  <p className="font-display text-lg font-bold text-[var(--text-primary)] truncate">
+                    {displayNameTrimmed || user.displayName}
+                  </p>
+                  <p className="text-xs font-mono-tabular text-[var(--text-secondary)] truncate">
+                    @{cleanedUsername || user.username} · {user.email}
+                  </p>
+                  <p className="text-xs text-[var(--text-muted)] line-clamp-2 pt-0.5">
+                    {bio.trim() || 'Add a short bio so people know who you are.'}
+                  </p>
+                </div>
+              </div>
+
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                onChange={handleAvatarInputChange}
+                className="hidden"
+              />
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => avatarInputRef.current?.click()}
+                  disabled={savingAvatar}
+                  className="h-9 px-3.5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  {savingAvatar ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                   ) : (
-                    <Camera className="w-3 h-3" aria-hidden="true" />
+                    <Upload className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
-                </span>
-              </button>
-              <div className="min-w-0 space-y-1.5">
-                <input
-                  ref={avatarInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
-                  onChange={handleAvatarUpload}
-                  className="hidden"
-                />
-                <div className="flex flex-wrap items-center gap-2">
+                  <span>{avatarUrl ? 'Change photo' : 'Upload photo'}</span>
+                </button>
+
+                {canRepositionCurrentPhoto && (
                   <button
                     type="button"
-                    onClick={() => avatarInputRef.current?.click()}
-                    disabled={uploadingAvatar}
-                    className="inline-flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-60 transition-colors"
+                    onClick={handleOpenRepositionExisting}
+                    disabled={savingAvatar}
+                    className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-medium text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
                   >
-                    {uploadingAvatar ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    <span>
-                      {uploadingAvatar
-                        ? 'Saving photo…'
-                        : avatarUrl
-                          ? 'Change photo'
-                          : 'Add photo'}
-                    </span>
+                    <Crop className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Reposition</span>
                   </button>
-                  {avatarUrl && (
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveAvatar()}
-                      disabled={uploadingAvatar}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] px-3 py-2 text-xs font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/10 disabled:opacity-60 transition-colors"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Remove</span>
-                    </button>
-                  )}
-                </div>
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  {user.email} · PNG, JPG, WebP, or GIF up to 8 MB
-                </p>
+                )}
+
+                {avatarUrl && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveAvatar()}
+                    disabled={savingAvatar}
+                    aria-label="Remove profile photo"
+                    className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--status-danger)]/10 text-xs font-medium text-[var(--status-danger)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Remove</span>
+                  </button>
+                )}
               </div>
             </div>
 
+            <p className="mt-3 text-[11px] text-[var(--text-muted)]">
+              {dragOverAvatar
+                ? 'Drop your photo here to open the position & zoom editor.'
+                : 'Click Change photo or drag & drop an image (JPG, PNG, WebP, GIF up to 8 MB) to crop, zoom, and frame it.'}
+            </p>
+          </div>
+
+          {/* Editable Profile Form */}
+          <form onSubmit={handleSaveProfile} className="p-5 sm:p-6 space-y-4">
             <div className="grid sm:grid-cols-2 gap-4">
-              <div>
-                <label htmlFor="settings-name" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                  Display name
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="settings-name"
+                    className="block text-xs font-semibold text-[var(--text-secondary)]"
+                  >
+                    Display name
+                  </label>
+                  <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                    {displayName.length}/{BLUEPRINT_LIMITS.DISPLAY_NAME_MAX}
+                  </span>
+                </div>
                 <input
                   id="settings-name"
                   type="text"
@@ -379,48 +507,112 @@ export function SettingsView({
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   required
-                  className="w-full h-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 text-sm text-[var(--text-primary)]"
+                  placeholder="Your full name"
+                  className="w-full h-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
                 />
+                {!isNameValid && (
+                  <p className="text-[11px] text-[var(--status-danger)]">
+                    Enter at least 2 characters.
+                  </p>
+                )}
               </div>
-              <div>
-                <label htmlFor="settings-username" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                  Username
-                </label>
-                <input
-                  id="settings-username"
-                  type="text"
-                  maxLength={BLUEPRINT_LIMITS.USERNAME_MAX}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value.toLowerCase())}
-                  required
-                  className="w-full h-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 text-sm text-[var(--text-primary)]"
-                />
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="settings-username"
+                    className="block text-xs font-semibold text-[var(--text-secondary)]"
+                  >
+                    Username
+                  </label>
+                  <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                    {cleanedUsername.length}/{BLUEPRINT_LIMITS.USERNAME_MAX}
+                  </span>
+                </div>
+                <div className="relative">
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-mono-tabular text-[var(--text-muted)] select-none"
+                  >
+                    @
+                  </span>
+                  <input
+                    id="settings-username"
+                    type="text"
+                    maxLength={BLUEPRINT_LIMITS.USERNAME_MAX}
+                    value={username}
+                    onChange={(e) =>
+                      setUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ''))
+                    }
+                    required
+                    placeholder="your_handle"
+                    className="w-full h-10 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] pl-7 pr-3 text-sm font-mono-tabular text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
+                  />
+                </div>
+                {!isUsernameValid && (
+                  <p className="text-[11px] text-[var(--status-danger)]">
+                    Use 3–24 lowercase letters, numbers, or underscores.
+                  </p>
+                )}
               </div>
             </div>
 
-            <div>
-              <label htmlFor="settings-bio" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                Bio
-              </label>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="settings-bio"
+                  className="block text-xs font-semibold text-[var(--text-secondary)]"
+                >
+                  Bio
+                </label>
+                <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                  {bio.length}/{BLUEPRINT_LIMITS.BIO_MAX}
+                </span>
+              </div>
               <textarea
                 id="settings-bio"
-                rows={2}
+                rows={3}
                 maxLength={BLUEPRINT_LIMITS.BIO_MAX}
                 value={bio}
                 onChange={(e) => setBio(e.target.value)}
-                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 py-2 text-sm text-[var(--text-primary)] resize-none"
+                placeholder="Write a short note about yourself, role, or status…"
+                className="w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] resize-none focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)]"
               />
             </div>
 
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={savingProfile}
-                className="h-10 px-5 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60"
-              >
-                {savingProfile && <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />}
-                Save Profile
-              </button>
+            <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
+              <span className="text-xs text-[var(--text-muted)]">
+                {hasProfileChanges
+                  ? 'You have unsaved profile changes.'
+                  : 'Profile is synced across all your chats and groups.'}
+              </span>
+
+              <div className="flex items-center gap-2 ml-auto">
+                {hasProfileChanges && (
+                  <button
+                    type="button"
+                    disabled={savingProfile}
+                    onClick={handleResetProfileForm}
+                    className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Reset</span>
+                  </button>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={savingProfile || !hasProfileChanges || !isNameValid || !isUsernameValid}
+                  className="h-9 px-4 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
+                >
+                  {savingProfile ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>{savingProfile ? 'Saving…' : 'Save Profile'}</span>
+                </button>
+              </div>
             </div>
           </form>
         </section>
@@ -739,6 +931,25 @@ export function SettingsView({
           </p>
         </section>
       </div>
+
+      {/* Interactive Profile Photo Cropper & Positioner */}
+      <AvatarCropperModal
+        open={cropperOpen}
+        sourceFile={cropperFile}
+        sourceDataUrl={cropperDataUrl}
+        title="Position Profile Photo"
+        saving={savingAvatar}
+        onCancel={() => {
+          setCropperOpen(false);
+          setCropperFile(null);
+          setCropperDataUrl(null);
+        }}
+        onConfirm={handleConfirmCroppedAvatar}
+        onPickDifferentFile={(file) => {
+          setCropperDataUrl(null);
+          setCropperFile(file);
+        }}
+      />
     </div>
   );
 }

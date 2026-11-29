@@ -9,7 +9,6 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  KeyRound,
   Loader2,
   Lock,
   LogOut,
@@ -30,26 +29,20 @@ import {
 import { isAuthorizedAdminEmail } from '@/lib/admin/analytics';
 import { getFirebaseErrorCode } from '@/lib/firebase/auth-helpers';
 
-type AdminAuthMode = 'signin' | 'setup' | 'forgot';
-
 export function AdminAuthView() {
   const { resolvedTheme, toggleTheme } = useTheme();
   const {
     firebaseUser,
     signInWithEmail,
-    signUpWithEmail,
     signInWithGoogle,
-    sendPasswordReset,
     resendVerificationEmail,
     checkEmailVerification,
     signOut,
     signingOut,
   } = useFirebaseAuth();
 
-  const [mode, setMode] = useState<AdminAuthMode>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
@@ -85,124 +78,6 @@ export function AdminAuthView() {
     return () => clearInterval(timer);
   }, [isSignedInAsAuthorizedUnverified, checkEmailVerification]);
 
-  const switchMode = (next: AdminAuthMode) => {
-    setError(null);
-    setNotice(null);
-    setPassword('');
-    setConfirmPassword('');
-    setMode(next);
-  };
-
-  const handleSignIn = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setNotice(null);
-
-    const normalized = email.trim().toLowerCase();
-    if (!normalized || !password) {
-      setError('Enter both your administrator email and password.');
-      return;
-    }
-
-    if (!isAuthorizedAdminEmail(normalized)) {
-      setError('This email is not authorized to access the Kestrel Admin Console.');
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      const result = await signInWithEmail(normalized, password);
-      if (result.needsVerification) {
-        setNotice(
-          'Your administrator email is not verified yet. Please verify your inbox to unlock the console.'
-        );
-      }
-    } catch (err) {
-      const code = getFirebaseErrorCode(err);
-      if (
-        code === 'auth/invalid-credential' ||
-        code === 'auth/user-not-found' ||
-        code === 'auth/wrong-password'
-      ) {
-        setError(
-          'Invalid email or password. If you have not registered a password for this admin account yet, choose "First-time password setup" or sign in with Google.'
-        );
-      } else {
-        setError(formatFirebaseAuthError(err, 'Could not sign in to the Admin Console.'));
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleFirstTimeSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setNotice(null);
-
-    const normalized = email.trim().toLowerCase();
-    if (!isAuthorizedAdminEmail(normalized)) {
-      setError('Only the designated administrator email can initialize console credentials.');
-      return;
-    }
-    if (password.length < 8) {
-      setError('Choose a strong password of at least 8 characters.');
-      return;
-    }
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await signUpWithEmail({
-        displayName: 'Kestrel Administrator',
-        email: normalized,
-        password,
-      });
-      setNotice(
-        'Administrator credentials created. Check your inbox and verify the email link to activate console access.'
-      );
-    } catch (err) {
-      const code = getFirebaseErrorCode(err);
-      if (code === 'auth/email-already-in-use') {
-        setError(
-          'An account already exists for this email. Use "Reset password" to set a new password, or sign in with Google.'
-        );
-      } else {
-        setError(formatFirebaseAuthError(err, 'Could not initialize administrator credentials.'));
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleForgotPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setNotice(null);
-
-    const normalized = email.trim().toLowerCase();
-    if (!isAuthorizedAdminEmail(normalized)) {
-      setError('Password resets here are restricted to the designated administrator email.');
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await sendPasswordReset(normalized);
-      setNotice(
-        'Password reset instructions have been sent to your administrator inbox. After resetting, return here to sign in.'
-      );
-      setMode('signin');
-    } catch (err) {
-      setError(formatFirebaseAuthError(err, 'Could not send password reset email.'));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   const handleGoogleSignIn = async () => {
     setError(null);
     setNotice(null);
@@ -213,12 +88,52 @@ export function AdminAuthView() {
       const activeEmail = profile?.email ?? firebaseUser?.email ?? '';
       if (activeEmail && !isAuthorizedAdminEmail(activeEmail)) {
         await signOut();
-        setError('That Google account is not authorized for the Kestrel Admin Console.');
+        setError('Access denied. This account does not have administrator permission.');
       }
     } catch (err) {
       setError(formatFirebaseAuthError(err, 'Google sign-in could not be completed.'));
     } finally {
       setGooglePending(false);
+    }
+  };
+
+  const handleEmailSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+
+    const normalized = email.trim().toLowerCase();
+    if (!normalized || !password) {
+      setError('Enter both email and password.');
+      return;
+    }
+
+    if (!isAuthorizedAdminEmail(normalized)) {
+      setError('Access denied. This account does not have administrator permission.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const result = await signInWithEmail(normalized, password);
+      if (result.needsVerification) {
+        setNotice(
+          'Verify your email inbox to unlock the console, or click "Continue with Google" to verify instantly.'
+        );
+      }
+    } catch (err) {
+      const code = getFirebaseErrorCode(err);
+      if (
+        code === 'auth/invalid-credential' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/wrong-password'
+      ) {
+        setError('Invalid email or password. You can also sign in directly with Google above.');
+      } else {
+        setError(formatFirebaseAuthError(err, 'Could not sign in to the Admin Console.'));
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -244,7 +159,7 @@ export function AdminAuthView() {
     try {
       const verified = await checkEmailVerification();
       if (!verified) {
-        setNotice('Email not verified yet. Open the verification link in your inbox, then check again.');
+        setNotice('Email not verified yet. Open the link in your inbox, then check again.');
       }
     } catch (err) {
       setError(formatFirebaseAuthError(err, 'Could not refresh verification status.'));
@@ -293,7 +208,7 @@ export function AdminAuthView() {
 
       {/* Main Split Auth Layout */}
       <main className="flex-1 grid grid-cols-1 lg:grid-cols-[1.05fr_1fr]">
-        {/* Left Architectural Identity & Security Context Panel */}
+        {/* Left Architectural Security Context Panel */}
         <section className="hidden lg:flex flex-col justify-between p-12 xl:p-16 border-r border-[var(--border-hairline)] bg-[var(--bg-workspace)] relative overflow-hidden">
           <div className="max-w-md space-y-6">
             <div className="w-11 h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--accent-primary)] flex items-center justify-center">
@@ -308,8 +223,8 @@ export function AdminAuthView() {
                 Platform oversight for Kestrel messaging.
               </h1>
               <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-                Monitor real-time user growth, group creation, message throughput, and Firestore
-                storage footprint from a single isolated console.
+                Monitor real-time user growth, group activity, message volume, and Firestore storage
+                from a single console locked exclusively to the owner account.
               </p>
             </div>
           </div>
@@ -317,21 +232,23 @@ export function AdminAuthView() {
           <div className="max-w-md space-y-5 pt-10 border-t border-[var(--border-hairline)]">
             <div className="grid grid-cols-2 gap-6 text-xs">
               <div className="space-y-1">
-                <p className="font-semibold text-[var(--text-primary)]">Directory & Removal</p>
+                <p className="font-semibold text-[var(--text-primary)]">Single Owner Lock</p>
                 <p className="text-[var(--text-muted)] leading-relaxed">
-                  Inspect registered accounts, suspend abusive users, or remove accounts cleanly.
+                  Only the authorized administrator email can open this console. No other user has
+                  access.
                 </p>
               </div>
               <div className="space-y-1">
-                <p className="font-semibold text-[var(--text-primary)]">Groups & Storage</p>
+                <p className="font-semibold text-[var(--text-primary)]">Database Enforced</p>
                 <p className="text-[var(--text-muted)] leading-relaxed">
-                  Audit active group spaces, message counts, and attachment storage usage.
+                  Every directory read, moderation action, and deletion is verified by Firestore
+                  rules.
                 </p>
               </div>
             </div>
 
             <p className="text-xs text-[var(--text-muted)] font-mono-tabular">
-              Protected by verified Firebase Authentication and server-enforced Firestore rules.
+              New administrator registration is permanently disabled.
             </p>
           </div>
         </section>
@@ -375,7 +292,7 @@ export function AdminAuthView() {
                     ) : (
                       <LogOut className="w-4 h-4" aria-hidden="true" />
                     )}
-                    <span>Sign out & switch to Admin login</span>
+                    <span>Sign out &amp; switch account</span>
                   </button>
 
                   <Link
@@ -398,12 +315,11 @@ export function AdminAuthView() {
                     Verify administrator email
                   </h2>
                   <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
-                    Firestore security rules require a verified email before unlocking admin data.
-                    Open the verification link sent to{' '}
+                    Confirm the verification link sent to{' '}
                     <span className="font-medium text-[var(--text-primary)]">
                       {firebaseUser?.email}
-                    </span>
-                    .
+                    </span>{' '}
+                    or sign in with Google to unlock immediately.
                   </p>
                 </div>
 
@@ -428,14 +344,28 @@ export function AdminAuthView() {
                 <div className="space-y-2.5">
                   <button
                     type="button"
-                    disabled={checkingVerification}
-                    onClick={() => void handleCheckVerification()}
-                    className="w-full h-11 px-4 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                    disabled={googlePending}
+                    onClick={() => void handleGoogleSignIn()}
+                    className="w-full h-11 px-4 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60 whitespace-nowrap"
                   >
-                    {checkingVerification ? (
+                    {googlePending ? (
                       <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                     ) : (
-                      <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                      <Shield className="w-4 h-4" aria-hidden="true" />
+                    )}
+                    <span>Verify instantly with Google</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={checkingVerification}
+                    onClick={() => void handleCheckVerification()}
+                    className="w-full h-10 px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {checkingVerification ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                     )}
                     <span>I verified my email</span>
                   </button>
@@ -444,7 +374,7 @@ export function AdminAuthView() {
                     type="button"
                     disabled={resending || resendCooldown > 0}
                     onClick={() => void handleResendVerification()}
-                    className="w-full h-10 px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                    className="w-full h-10 px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 whitespace-nowrap"
                   >
                     {resending ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
@@ -460,20 +390,6 @@ export function AdminAuthView() {
 
                   <button
                     type="button"
-                    disabled={googlePending}
-                    onClick={() => void handleGoogleSignIn()}
-                    className="w-full h-10 px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
-                  >
-                    {googlePending ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Shield className="w-3.5 h-3.5 text-[var(--accent-primary)]" aria-hidden="true" />
-                    )}
-                    <span>Verify instantly with Google Sign-In</span>
-                  </button>
-
-                  <button
-                    type="button"
                     onClick={() => void signOut()}
                     className="w-full py-2 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
                   >
@@ -485,18 +401,10 @@ export function AdminAuthView() {
               <div className="space-y-6" data-testid="admin-login-form">
                 <div className="space-y-1.5">
                   <h2 className="font-display text-2xl font-bold tracking-tight text-[var(--text-primary)]">
-                    {mode === 'signin'
-                      ? 'Admin Sign In'
-                      : mode === 'setup'
-                        ? 'Initialize Admin Password'
-                        : 'Reset Admin Password'}
+                    Admin Sign In
                   </h2>
                   <p className="text-xs sm:text-sm text-[var(--text-secondary)]">
-                    {mode === 'signin'
-                      ? 'Authenticate with your verified administrator account to open the dashboard.'
-                      : mode === 'setup'
-                        ? 'Register a Firebase email and password credential for your administrator account.'
-                        : 'Send a password reset link to your authorized administrator email.'}
+                    Sign in with the authorized administrator account to open the dashboard.
                   </p>
                 </div>
 
@@ -519,23 +427,36 @@ export function AdminAuthView() {
                   </div>
                 )}
 
-                <form
-                  onSubmit={
-                    mode === 'signin'
-                      ? handleSignIn
-                      : mode === 'setup'
-                        ? handleFirstTimeSetup
-                        : handleForgotPassword
-                  }
-                  className="space-y-4"
-                  noValidate
+                <button
+                  type="button"
+                  disabled={googlePending || submitting}
+                  onClick={() => void handleGoogleSignIn()}
+                  data-testid="admin-google-signin"
+                  className="w-full h-11 px-4 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-sm font-semibold inline-flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60 whitespace-nowrap"
                 >
+                  {googlePending ? (
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Shield className="w-4 h-4" aria-hidden="true" />
+                  )}
+                  <span>Continue with Google</span>
+                </button>
+
+                <div className="relative flex items-center justify-center">
+                  <div className="w-full border-t border-[var(--border-hairline)]" />
+                  <span className="bg-[var(--bg-workspace)] px-3 text-[11px] text-[var(--text-muted)] whitespace-nowrap">
+                    or sign in with email
+                  </span>
+                  <div className="w-full border-t border-[var(--border-hairline)]" />
+                </div>
+
+                <form onSubmit={handleEmailSignIn} className="space-y-4" noValidate>
                   <div className="space-y-1.5">
                     <label
                       htmlFor="admin-email"
                       className="block text-xs font-semibold text-[var(--text-secondary)]"
                     >
-                      Administrator Email
+                      Email
                     </label>
                     <div className="relative">
                       <Mail
@@ -550,162 +471,70 @@ export function AdminAuthView() {
                         required
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
-                        placeholder="admin@domain.com"
+                        placeholder="Enter administrator email"
                         className="w-full h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-10 pr-3.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)] transition-colors"
                       />
                     </div>
                   </div>
 
-                  {mode !== 'forgot' && (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="admin-password"
-                          className="block text-xs font-semibold text-[var(--text-secondary)]"
-                        >
-                          Password
-                        </label>
-                        {mode === 'signin' && (
-                          <button
-                            type="button"
-                            onClick={() => switchMode('forgot')}
-                            className="text-xs font-medium text-[var(--accent-primary)] hover:underline"
-                          >
-                            Forgot password?
-                          </button>
-                        )}
-                      </div>
-                      <div className="relative">
-                        <Lock
-                          className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                          aria-hidden="true"
-                        />
-                        <input
-                          id="admin-password"
-                          name="password"
-                          type={showPassword ? 'text' : 'password'}
-                          autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
-                          required
-                          value={password}
-                          onChange={(e) => setPassword(e.target.value)}
-                          placeholder="Enter your password"
-                          className="w-full h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-10 pr-10 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)] transition-colors"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowPassword((v) => !v)}
-                          aria-label={showPassword ? 'Hide password' : 'Show password'}
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
-                        >
-                          {showPassword ? (
-                            <EyeOff className="w-4 h-4" aria-hidden="true" />
-                          ) : (
-                            <Eye className="w-4 h-4" aria-hidden="true" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {mode === 'setup' && (
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="admin-confirm-password"
-                        className="block text-xs font-semibold text-[var(--text-secondary)]"
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="admin-password"
+                      className="block text-xs font-semibold text-[var(--text-secondary)]"
+                    >
+                      Password
+                    </label>
+                    <div className="relative">
+                      <Lock
+                        className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="admin-password"
+                        name="password"
+                        type={showPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Enter password"
+                        className="w-full h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-10 pr-10 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)] transition-colors"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
                       >
-                        Confirm Password
-                      </label>
-                      <div className="relative">
-                        <KeyRound
-                          className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                          aria-hidden="true"
-                        />
-                        <input
-                          id="admin-confirm-password"
-                          name="confirmPassword"
-                          type={showPassword ? 'text' : 'password'}
-                          autoComplete="new-password"
-                          required
-                          value={confirmPassword}
-                          onChange={(e) => setConfirmPassword(e.target.value)}
-                          placeholder="Re-enter your password"
-                          className="w-full h-11 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-10 pr-3.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/35 focus:border-[var(--accent-primary)] transition-colors"
-                        />
-                      </div>
+                        {showPassword ? (
+                          <EyeOff className="w-4 h-4" aria-hidden="true" />
+                        ) : (
+                          <Eye className="w-4 h-4" aria-hidden="true" />
+                        )}
+                      </button>
                     </div>
-                  )}
+                  </div>
 
                   <button
                     type="submit"
                     disabled={submitting || googlePending}
-                    className="w-full h-11 px-4 rounded-xl bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60 whitespace-nowrap"
+                    data-testid="admin-signin-submit"
+                    className="w-full h-11 px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60 whitespace-nowrap"
                   >
                     {submitting ? (
                       <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
                     ) : (
                       <>
-                        <span>
-                          {mode === 'signin'
-                            ? 'Sign in to Console'
-                            : mode === 'setup'
-                              ? 'Create Admin Credential'
-                              : 'Send Reset Link'}
-                        </span>
+                        <span>Sign in with Email</span>
                         <ArrowRight className="w-4 h-4" aria-hidden="true" />
                       </>
                     )}
                   </button>
                 </form>
 
-                {mode === 'signin' && (
-                  <>
-                    <div className="relative flex items-center justify-center">
-                      <div className="w-full border-t border-[var(--border-hairline)]" />
-                      <span className="bg-[var(--bg-workspace)] px-3 text-[11px] text-[var(--text-muted)] whitespace-nowrap">
-                        or continue with
-                      </span>
-                      <div className="w-full border-t border-[var(--border-hairline)]" />
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={googlePending || submitting}
-                      onClick={() => void handleGoogleSignIn()}
-                      className="w-full h-11 px-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-sm font-semibold text-[var(--text-primary)] inline-flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60 whitespace-nowrap"
-                    >
-                      {googlePending ? (
-                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Shield className="w-4 h-4 text-[var(--accent-primary)]" aria-hidden="true" />
-                      )}
-                      <span>Continue with Google</span>
-                    </button>
-                  </>
-                )}
-
-                <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
-                  {mode === 'signin' ? (
-                    <>
-                      <span>First time using password login?</span>
-                      <button
-                        type="button"
-                        onClick={() => switchMode('setup')}
-                        className="font-semibold text-[var(--accent-primary)] hover:underline whitespace-nowrap"
-                      >
-                        First-time password setup
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => switchMode('signin')}
-                      className="font-semibold text-[var(--accent-primary)] hover:underline inline-flex items-center gap-1.5"
-                    >
-                      <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Back to Admin Sign In</span>
-                    </button>
-                  )}
-                </div>
+                <p className="pt-3 border-t border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)] leading-relaxed">
+                  Restricted portal — only the designated administrator account can sign in.
+                </p>
               </div>
             )}
           </motion.div>

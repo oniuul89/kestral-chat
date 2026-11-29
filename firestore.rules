@@ -926,15 +926,11 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Platform administrators allowlist (bootstrapped owner manages)
+    // Platform administrators allowlist (locked: no new admin records can be created)
     match /admins/{adminId} {
       allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
       allow list: if isBootstrappedAdmin();
-      allow create: if isBootstrappedAdmin() &&
-        isValidId(adminId) &&
-        isValidAdminEntry(incoming(), adminId) &&
-        incoming().grantedBy == request.auth.uid &&
-        incoming().createdAt == request.time;
+      allow create: if false;
       allow update: if false;
       allow delete: if isBootstrappedAdmin() && isValidId(adminId);
     }

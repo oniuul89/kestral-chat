@@ -3,6 +3,25 @@ import type { PublicProfile } from '@/types/messaging';
 export const AVATAR_DATA_URL_MAX = 65_000;
 export const MESSAGE_AVATAR_URL_MAX = 500;
 export const MAX_AVATAR_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MB source image before client-side compression
+export const AVATAR_CROP_VIEWPORT_SIZE = 260;
+export const AVATAR_MIN_ZOOM = 1;
+export const AVATAR_MAX_ZOOM = 3;
+
+export type AvatarRotation = 0 | 90 | 180 | 270;
+
+export interface AvatarCropTransform {
+  zoom: number;
+  offsetX: number;
+  offsetY: number;
+  rotation: AvatarRotation;
+}
+
+export const DEFAULT_AVATAR_CROP_TRANSFORM: AvatarCropTransform = {
+  zoom: 1,
+  offsetX: 0,
+  offsetY: 0,
+  rotation: 0,
+};
 
 const ALLOWED_AVATAR_MIMES = new Set([
   'image/jpeg',
@@ -88,6 +107,90 @@ export function computeSquareCropRect(
 }
 
 /**
+ * Returns the visual width and height of an image after a quarter-turn rotation.
+ */
+export function getEffectiveImageDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+  rotation: AvatarRotation
+): { width: number; height: number } {
+  const safeW = Math.max(1, Number.isFinite(naturalWidth) ? naturalWidth : 1);
+  const safeH = Math.max(1, Number.isFinite(naturalHeight) ? naturalHeight : 1);
+  if (rotation === 90 || rotation === 270) {
+    return { width: safeH, height: safeW };
+  }
+  return { width: safeW, height: safeH };
+}
+
+/**
+ * Computes the base scale so the rotated image fully covers the square crop viewport
+ * at zoom = 1 without leaving any blank edges.
+ */
+export function computeCoverScale(
+  effWidth: number,
+  effHeight: number,
+  viewportSize: number = AVATAR_CROP_VIEWPORT_SIZE
+): number {
+  const safeV = Math.max(1, Number.isFinite(viewportSize) ? viewportSize : AVATAR_CROP_VIEWPORT_SIZE);
+  const safeW = Math.max(1, Number.isFinite(effWidth) ? effWidth : 1);
+  const safeH = Math.max(1, Number.isFinite(effHeight) ? effHeight : 1);
+  return Math.max(safeV / safeW, safeV / safeH);
+}
+
+/**
+ * Clamps zoom to [AVATAR_MIN_ZOOM, AVATAR_MAX_ZOOM].
+ */
+export function clampAvatarZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return AVATAR_MIN_ZOOM;
+  return Math.min(AVATAR_MAX_ZOOM, Math.max(AVATAR_MIN_ZOOM, zoom));
+}
+
+/**
+ * Rotates clockwise by 90 degrees within {0, 90, 180, 270}.
+ */
+export function nextAvatarRotation(rotation: AvatarRotation): AvatarRotation {
+  const next = (rotation + 90) % 360;
+  if (next === 90 || next === 180 || next === 270) return next;
+  return 0;
+}
+
+/**
+ * Clamps pan offsets (offsetX, offsetY) inside the crop viewport so the image
+ * can be positioned freely while never exposing empty borders inside the circle.
+ */
+export function clampAvatarCropTransform(params: {
+  naturalWidth: number;
+  naturalHeight: number;
+  transform: AvatarCropTransform;
+  viewportSize?: number;
+}): AvatarCropTransform {
+  const { naturalWidth, naturalHeight, transform, viewportSize = AVATAR_CROP_VIEWPORT_SIZE } = params;
+  const safeV = Math.max(1, Number.isFinite(viewportSize) ? viewportSize : AVATAR_CROP_VIEWPORT_SIZE);
+  const zoom = clampAvatarZoom(transform.zoom);
+  const { width: effW, height: effH } = getEffectiveImageDimensions(
+    naturalWidth,
+    naturalHeight,
+    transform.rotation
+  );
+  const baseScale = computeCoverScale(effW, effH, safeV);
+  const renderedW = effW * baseScale * zoom;
+  const renderedH = effH * baseScale * zoom;
+
+  const maxOffsetX = Math.max(0, (renderedW - safeV) / 2);
+  const maxOffsetY = Math.max(0, (renderedH - safeV) / 2);
+
+  const rawX = Number.isFinite(transform.offsetX) ? transform.offsetX : 0;
+  const rawY = Number.isFinite(transform.offsetY) ? transform.offsetY : 0;
+
+  return {
+    zoom,
+    rotation: transform.rotation,
+    offsetX: Math.min(maxOffsetX, Math.max(-maxOffsetX, rawX)),
+    offsetY: Math.min(maxOffsetY, Math.max(-maxOffsetY, rawY)),
+  };
+}
+
+/**
  * Validates whether an avatar URL is safe to store and render inside an <img> tag.
  * Accepts empty string, https:// URLs, relative /api/profile/avatar/ URLs, and
  * compact raster data:image/(jpeg|png|webp|gif);base64,... URLs within Firestore limits.
@@ -160,8 +263,10 @@ export function mergeGroupCandidates(params: {
   );
 }
 
-function renderCroppedDataUrl(
+function renderTransformedDataUrl(
   img: HTMLImageElement,
+  transform: AvatarCropTransform,
+  viewportSize: number,
   targetDim: number,
   mimeType: 'image/webp' | 'image/jpeg',
   quality: number
@@ -170,7 +275,16 @@ function renderCroppedDataUrl(
   const srcH = img.naturalHeight || img.height;
   if (!srcW || !srcH) return null;
 
-  const { sx, sy, size } = computeSquareCropRect(srcW, srcH);
+  const clamped = clampAvatarCropTransform({
+    naturalWidth: srcW,
+    naturalHeight: srcH,
+    transform,
+    viewportSize,
+  });
+  const { width: effW, height: effH } = getEffectiveImageDimensions(srcW, srcH, clamped.rotation);
+  const baseScale = computeCoverScale(effW, effH, viewportSize);
+  const ratio = targetDim / viewportSize;
+
   const canvas = document.createElement('canvas');
   canvas.width = targetDim;
   canvas.height = targetDim;
@@ -182,7 +296,16 @@ function renderCroppedDataUrl(
   ctx.imageSmoothingQuality = 'high';
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, targetDim, targetDim);
-  ctx.drawImage(img, sx, sy, size, size, 0, 0, targetDim, targetDim);
+
+  ctx.save();
+  ctx.translate(
+    targetDim / 2 + clamped.offsetX * ratio,
+    targetDim / 2 + clamped.offsetY * ratio
+  );
+  ctx.scale(clamped.zoom * baseScale * ratio, clamped.zoom * baseScale * ratio);
+  ctx.rotate((clamped.rotation * Math.PI) / 180);
+  ctx.drawImage(img, -srcW / 2, -srcH / 2, srcW, srcH);
+  ctx.restore();
 
   try {
     const dataUrl = canvas.toDataURL(mimeType, quality);
@@ -196,12 +319,67 @@ function renderCroppedDataUrl(
 }
 
 /**
- * Browser-side avatar processor: validates, center-crops to square, and compresses
- * any user photo into a compact base64 data URL (<= 48 KB typical, <= 65 KB hard cap)
- * so profile & group pictures persist directly in Firestore and work reliably on
- * Vercel, AI Studio, and mobile devices with zero server filesystem dependency.
+ * Exports a user-positioned & zoomed avatar image to a compact Firestore-safe base64 data URL.
  */
-export async function processAvatarImageFile(file: File): Promise<string> {
+export function exportCroppedAvatarFromImage(
+  img: HTMLImageElement,
+  transform: AvatarCropTransform = DEFAULT_AVATAR_CROP_TRANSFORM,
+  viewportSize: number = AVATAR_CROP_VIEWPORT_SIZE
+): string {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    throw new Error('Image processing is only available in the browser.');
+  }
+
+  const attempts: Array<{ dim: number; mime: 'image/webp' | 'image/jpeg'; quality: number }> = [
+    { dim: 320, mime: 'image/webp', quality: 0.84 },
+    { dim: 256, mime: 'image/webp', quality: 0.82 },
+    { dim: 256, mime: 'image/jpeg', quality: 0.8 },
+    { dim: 224, mime: 'image/jpeg', quality: 0.74 },
+    { dim: 192, mime: 'image/jpeg', quality: 0.68 },
+    { dim: 160, mime: 'image/jpeg', quality: 0.62 },
+  ];
+
+  const preferredTargetMax = 48_000;
+  let smallestValid: string | null = null;
+
+  for (const attempt of attempts) {
+    const candidate = renderTransformedDataUrl(
+      img,
+      transform,
+      viewportSize,
+      attempt.dim,
+      attempt.mime,
+      attempt.quality
+    );
+    if (!candidate) continue;
+    if (candidate.length <= preferredTargetMax && isSafeAvatarUrl(candidate)) {
+      return candidate;
+    }
+    if (
+      candidate.length <= AVATAR_DATA_URL_MAX &&
+      isSafeAvatarUrl(candidate) &&
+      (!smallestValid || candidate.length < smallestValid.length)
+    ) {
+      smallestValid = candidate;
+    }
+  }
+
+  if (smallestValid) {
+    return smallestValid;
+  }
+
+  throw new Error('Photo could not be compressed small enough. Please choose a simpler image.');
+}
+
+/**
+ * Browser-side avatar processor: validates, crops with optional user positioning/zoom/rotation,
+ * and compresses any user photo into a compact base64 data URL (<= 48 KB typical, <= 65 KB cap).
+ */
+export async function processAvatarImageFile(
+  file: File,
+  transform: AvatarCropTransform = DEFAULT_AVATAR_CROP_TRANSFORM,
+  viewportSize: number = AVATAR_CROP_VIEWPORT_SIZE
+): Promise<string> {
   const validationErr = validateAvatarFileInput(file);
   if (validationErr) {
     throw new Error(validationErr);
@@ -219,37 +397,7 @@ export async function processAvatarImageFile(file: File): Promise<string> {
       el.src = objectUrl;
     });
 
-    const attempts: Array<{ dim: number; mime: 'image/webp' | 'image/jpeg'; quality: number }> = [
-      { dim: 256, mime: 'image/webp', quality: 0.82 },
-      { dim: 256, mime: 'image/jpeg', quality: 0.8 },
-      { dim: 224, mime: 'image/jpeg', quality: 0.74 },
-      { dim: 192, mime: 'image/jpeg', quality: 0.68 },
-      { dim: 160, mime: 'image/jpeg', quality: 0.62 },
-    ];
-
-    const preferredTargetMax = 48_000;
-    let smallestValid: string | null = null;
-
-    for (const attempt of attempts) {
-      const candidate = renderCroppedDataUrl(img, attempt.dim, attempt.mime, attempt.quality);
-      if (!candidate) continue;
-      if (candidate.length <= preferredTargetMax && isSafeAvatarUrl(candidate)) {
-        return candidate;
-      }
-      if (
-        candidate.length <= AVATAR_DATA_URL_MAX &&
-        isSafeAvatarUrl(candidate) &&
-        (!smallestValid || candidate.length < smallestValid.length)
-      ) {
-        smallestValid = candidate;
-      }
-    }
-
-    if (smallestValid) {
-      return smallestValid;
-    }
-
-    throw new Error('Photo could not be compressed small enough. Please choose a simpler image.');
+    return exportCroppedAvatarFromImage(img, transform, viewportSize);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
