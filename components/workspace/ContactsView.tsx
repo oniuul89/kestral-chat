@@ -19,6 +19,10 @@ import {
   toggleBlock,
   toggleContact,
 } from '@/lib/firebase/messaging';
+import {
+  clearAutoContactDismissed,
+  markAutoContactDismissed,
+} from '@/lib/messaging/auto-contacts';
 import { useFirebaseAuth } from '@/components/providers/FirebaseProvider';
 import type { PublicProfile } from '@/types/messaging';
 
@@ -83,6 +87,11 @@ export function ContactsView({ onStartDirectChat, onNotify }: ContactsViewProps)
 
   const handleToggleContact = async (userId: string, add: boolean) => {
     if (!profile?.id) return;
+    if (add) {
+      clearAutoContactDismissed(profile.id, userId);
+    } else {
+      markAutoContactDismissed(profile.id, userId);
+    }
     await toggleContact(profile.id, userId, add);
     setSearchResults((prev) =>
       prev.map((u) => (u.id === userId ? { ...u, isContact: add } : u))
@@ -104,7 +113,7 @@ export function ContactsView({ onStartDirectChat, onNotify }: ContactsViewProps)
             Contacts &amp; Directory
           </h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Find people by username or manage your saved contacts.
+            People you message or call are saved here automatically, or search by username.
           </p>
         </div>
 
@@ -203,7 +212,7 @@ export function ContactsView({ onStartDirectChat, onNotify }: ContactsViewProps)
             </div>
           ) : contacts.length === 0 ? (
             <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-8 text-center text-sm text-[var(--text-muted)]">
-              No saved contacts yet. Search above to add people you message often.
+              No saved contacts yet. Start a message or call and people will appear here automatically.
             </div>
           ) : (
             <div className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] divide-y divide-[var(--border-hairline)]">

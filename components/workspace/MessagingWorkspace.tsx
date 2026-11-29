@@ -35,6 +35,7 @@ import {
   createGroupConversation,
   createOrOpenDirectConversation,
   editMessage,
+  ensureContact,
   manageGroupMember,
   markConversationDelivered,
   markConversationRead,
@@ -76,6 +77,15 @@ import {
   type QueuedCallSignal,
 } from '@/lib/messaging/realtime';
 import { decideIncomingOfferAction } from '@/lib/messaging/call-state';
+import {
+  clearAutoContactDismissed,
+  collectAutoContactCandidatesFromConversations,
+  collectAutoContactCandidatesFromMessages,
+  collectOutgoingMessageContactTargets,
+  loadDismissedAutoContacts,
+  markAutoContactDismissed,
+  shouldAutoAddContact,
+} from '@/lib/messaging/auto-contacts';
 import type {
   AttachmentItem,
   ConversationSummary,
@@ -154,8 +164,13 @@ export function MessagingWorkspace({
     'connected' | 'connecting' | 'disconnected'
   >('connecting');
 
+  const [contactsLoaded, setContactsLoaded] = useState(false);
+
   const contactIdsRef = useRef<Set<string>>(new Set());
   const blockedIdsRef = useRef<Set<string>>(new Set());
+  const contactsLoadedRef = useRef(false);
+  const pendingAutoContactsRef = useRef<Set<string>>(new Set());
+  const dismissedAutoContactsRef = useRef<Set<string>>(new Set());
   const activeConvRef = useRef<string | null>(null);
   const settingsRef = useRef<UserSettings>(settings);
   const messagesByConvRef = useRef<Record<string, MessageItem[]>>(messagesByConv);
@@ -194,6 +209,60 @@ export function MessagingWorkspace({
   useEffect(() => {
     conversationsRef.current = conversations;
   }, [conversations]);
+
+  useEffect(() => {
+    dismissedAutoContactsRef.current = loadDismissedAutoContacts(user.id);
+  }, [user.id]);
+
+  const autoSaveContacts = useCallback(
+    (candidateIds: string[], options?: { forceOnActiveInteraction?: boolean }) => {
+      if (!user.id || candidateIds.length === 0) return;
+      const force = Boolean(options?.forceOnActiveInteraction);
+
+      for (const rawId of candidateIds) {
+        const targetId = rawId.trim();
+        if (!targetId || pendingAutoContactsRef.current.has(targetId)) continue;
+
+        const eligible = shouldAutoAddContact({
+          currentUserId: user.id,
+          candidateUserId: targetId,
+          existingContactIds: contactIdsRef.current,
+          blockedUserIds: blockedIdsRef.current,
+          dismissedUserIds: dismissedAutoContactsRef.current,
+          forceOnActiveInteraction: force,
+        });
+        if (!eligible) continue;
+
+        if (force && dismissedAutoContactsRef.current.has(targetId)) {
+          dismissedAutoContactsRef.current = clearAutoContactDismissed(user.id, targetId);
+        }
+
+        pendingAutoContactsRef.current.add(targetId);
+        void ensureContact(user.id, targetId)
+          .then((added) => {
+            if (added) {
+              contactIdsRef.current.add(targetId);
+              setConversations((prev) =>
+                prev.map((c) =>
+                  c.peerUser && c.peerUser.id === targetId
+                    ? { ...c, peerUser: { ...c.peerUser, isContact: true } }
+                    : c
+                )
+              );
+            }
+          })
+          .finally(() => {
+            pendingAutoContactsRef.current.delete(targetId);
+          });
+      }
+    },
+    [user.id]
+  );
+
+  const autoSaveContactsRef = useRef(autoSaveContacts);
+  useEffect(() => {
+    autoSaveContactsRef.current = autoSaveContacts;
+  }, [autoSaveContacts]);
 
   // Background-tab alert tracking
   const [backgroundUnreadCount, setBackgroundUnreadCount] = useState(0);
@@ -381,7 +450,24 @@ export function MessagingWorkspace({
   // Subscribe to contacts, blocks, and conversations in Firestore
   useEffect(() => {
     const unsubContacts = subscribeContacts(user.id, (list) => {
-      contactIdsRef.current = new Set(list.map((c) => c.id));
+      const nextSet = new Set(list.map((c) => c.id));
+      contactIdsRef.current = nextSet;
+      dismissedAutoContactsRef.current = loadDismissedAutoContacts(user.id);
+      contactsLoadedRef.current = true;
+      setContactsLoaded(true);
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.peerUser
+            ? {
+                ...c,
+                peerUser: {
+                  ...c.peerUser,
+                  isContact: nextSet.has(c.peerUser.id),
+                },
+              }
+            : c
+        )
+      );
     });
     const unsubBlocks = subscribeBlocks(user.id, (list) => {
       blockedIdsRef.current = new Set(list.map((b) => b.id));
@@ -436,6 +522,13 @@ export function MessagingWorkspace({
             if (lastMarkedDeliveredMsgIdByConvRef.current.get(c.id) !== lm.id) {
               lastMarkedDeliveredMsgIdByConvRef.current.set(c.id, lm.id);
               void markConversationDelivered(c.id, user.id);
+            }
+            if (lm.messageType !== 'system') {
+              const incomingTargets = [lm.senderId];
+              if (c.type === 'direct' && c.peerUser?.id) {
+                incomingTargets.push(c.peerUser.id);
+              }
+              autoSaveContactsRef.current(incomingTargets, { forceOnActiveInteraction: true });
             }
             const isTabVisible =
               typeof document === 'undefined' || document.visibilityState === 'visible';
@@ -512,6 +605,21 @@ export function MessagingWorkspace({
     };
   }, [user.id, pushToast]);
 
+  // Auto-add peers from existing conversations where messages have been exchanged
+  useEffect(() => {
+    if (!contactsLoaded || conversations.length === 0) return;
+    const candidates = collectAutoContactCandidatesFromConversations({
+      currentUserId: user.id,
+      conversations,
+      existingContactIds: contactIdsRef.current,
+      blockedUserIds: blockedIdsRef.current,
+      dismissedUserIds: dismissedAutoContactsRef.current,
+    });
+    if (candidates.length > 0) {
+      autoSaveContacts(candidates, { forceOnActiveInteraction: false });
+    }
+  }, [contactsLoaded, conversations, user.id, autoSaveContacts]);
+
   const activeClearedBefore = activeConvId ? clearedBeforeByConv[activeConvId] ?? null : null;
   const activeLimit = activeConvId ? limitByConv[activeConvId] ?? DEFAULT_MSG_LIMIT : DEFAULT_MSG_LIMIT;
 
@@ -542,6 +650,18 @@ export function MessagingWorkspace({
         ) {
           lastMarkedReadMsgIdByConvRef.current.set(activeConvId, latestIncomingId);
           void markConversationRead(activeConvId, user.id);
+        }
+        if (contactsLoadedRef.current && msgs.length > 0) {
+          const msgSenders = collectAutoContactCandidatesFromMessages({
+            currentUserId: user.id,
+            messages: msgs,
+            existingContactIds: contactIdsRef.current,
+            blockedUserIds: blockedIdsRef.current,
+            dismissedUserIds: dismissedAutoContactsRef.current,
+          });
+          if (msgSenders.length > 0) {
+            autoSaveContactsRef.current(msgSenders, { forceOnActiveInteraction: false });
+          }
         }
       }
     );
@@ -603,6 +723,9 @@ export function MessagingWorkspace({
         user.id,
         ({ id, conversationId, fromUserId, fromDisplayName, fromAvatarUrl, signal }) => {
           if (signal.kind === 'offer' && signal.sdp) {
+            if (fromUserId && fromUserId !== user.id) {
+              autoSaveContactsRef.current([fromUserId], { forceOnActiveInteraction: true });
+            }
             const incomingCallId =
               typeof signal.callId === 'string' && signal.callId ? signal.callId : id;
             const currentCall = activeCallRef.current;
@@ -881,6 +1004,17 @@ export function MessagingWorkspace({
         ...prev,
         [convId]: (prev[convId] ?? []).filter((m) => m.clientMessageId !== clientMessageId),
       }));
+      const targetConv = conversationsRef.current.find((c) => c.id === convId);
+      const autoTargets = collectOutgoingMessageContactTargets({
+        currentUserId: user.id,
+        conversation: targetConv,
+        recentMessages: messagesByConvRef.current[convId] ?? [],
+        existingContactIds: contactIdsRef.current,
+        blockedUserIds: blockedIdsRef.current,
+      });
+      if (autoTargets.length > 0) {
+        autoSaveContacts(autoTargets, { forceOnActiveInteraction: true });
+      }
     } catch (err) {
       setOptimisticMessagesByConv((prev) => ({
         ...prev,
@@ -951,6 +1085,21 @@ export function MessagingWorkspace({
           });
         })
       );
+      const forwardAutoTargets: string[] = [];
+      for (const targetCid of targetConversationIds) {
+        const targetConv = conversationsRef.current.find((c) => c.id === targetCid);
+        forwardAutoTargets.push(
+          ...collectOutgoingMessageContactTargets({
+            currentUserId: user.id,
+            conversation: targetConv,
+            existingContactIds: contactIdsRef.current,
+            blockedUserIds: blockedIdsRef.current,
+          })
+        );
+      }
+      if (forwardAutoTargets.length > 0) {
+        autoSaveContacts(forwardAutoTargets, { forceOnActiveInteraction: true });
+      }
       pushToast({ title: 'Message forwarded', tone: 'success' });
     } catch {
       pushToast({ title: 'Could not forward message', tone: 'error' });
@@ -1213,6 +1362,9 @@ export function MessagingWorkspace({
                     callOverlayStatusRef.current = 'ringing';
                     setIncomingCallSignals([]);
                     setActiveCall(nextSession);
+                    autoSaveContacts([activeConversation.peerUser.id], {
+                      forceOnActiveInteraction: true,
+                    });
                   }}
                   onTogglePin={() =>
                     patchConversation(activeConversation.id, {
@@ -1387,6 +1539,17 @@ export function MessagingWorkspace({
                   pushToast({ title: block ? 'User blocked' : 'User unblocked', tone: 'info' });
                 }}
                 onToggleContact={async (targetUserId, add) => {
+                  if (add) {
+                    dismissedAutoContactsRef.current = clearAutoContactDismissed(
+                      user.id,
+                      targetUserId
+                    );
+                  } else {
+                    dismissedAutoContactsRef.current = markAutoContactDismissed(
+                      user.id,
+                      targetUserId
+                    );
+                  }
                   await toggleContact(user.id, targetUserId, add);
                   pushToast({
                     title: add ? 'Added to contacts' : 'Removed from contacts',

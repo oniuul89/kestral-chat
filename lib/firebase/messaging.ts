@@ -639,10 +639,13 @@ export async function toggleContact(
   contactUserId: string,
   add: boolean
 ): Promise<void> {
+  if (!uid || !contactUserId || uid === contactUserId) return;
   const path = `users/${uid}/contacts/${contactUserId}`;
   const ref = doc(db, 'users', uid, 'contacts', contactUserId);
   try {
     if (add) {
+      const existing = await getDoc(ref);
+      if (existing.exists()) return;
       await setDoc(ref, {
         ownerId: uid,
         contactUserId,
@@ -653,6 +656,35 @@ export async function toggleContact(
     }
   } catch (error) {
     handleFirestoreError(error, add ? OperationType.CREATE : OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Quietly saves `contactUserId` into `uid`'s Contacts subcollection if not
+ * already present. Respects Firestore's `allow update: if false` and
+ * `exists(/users/{contactUserId})` rules without disrupting chat UX.
+ */
+export async function ensureContact(
+  uid: string,
+  contactUserId: string
+): Promise<boolean> {
+  if (!uid || !contactUserId || uid === contactUserId) return false;
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return false;
+  const ref = doc(db, 'users', uid, 'contacts', contactUserId);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) return false;
+    const targetSnap = await getDoc(doc(db, 'users', contactUserId));
+    if (!targetSnap.exists()) return false;
+    await setDoc(ref, {
+      ownerId: uid,
+      contactUserId,
+      createdAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    // Non-fatal background helper — never interrupt messaging or calling flows
+    return false;
   }
 }
 
