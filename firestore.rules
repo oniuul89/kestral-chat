@@ -423,6 +423,45 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAdminRetentionConfig(data) {
+      return data.keys().hasAll([
+          'enabled', 'cycleDays', 'keepRecentDays', 'quotaBytes',
+          'lastRunAt', 'nextRunAt', 'lastDeletedMessages', 'lastDeletedAttachments',
+          'lastFreedBytes', 'totalRuns', 'totalFreedBytes', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'enabled', 'cycleDays', 'keepRecentDays', 'quotaBytes',
+          'lastRunAt', 'nextRunAt', 'lastDeletedMessages', 'lastDeletedAttachments',
+          'lastFreedBytes', 'totalRuns', 'totalFreedBytes', 'updatedBy', 'updatedAt'
+        ]) &&
+        data.enabled is bool &&
+        data.cycleDays is int &&
+        data.cycleDays >= 2 &&
+        data.cycleDays <= 90 &&
+        data.keepRecentDays is int &&
+        data.keepRecentDays >= 1 &&
+        data.keepRecentDays <= 30 &&
+        data.keepRecentDays < data.cycleDays &&
+        data.quotaBytes is int &&
+        data.quotaBytes >= 104857600 &&
+        data.quotaBytes <= 107374182400 &&
+        (data.lastRunAt == null || data.lastRunAt is timestamp) &&
+        data.nextRunAt is timestamp &&
+        data.lastDeletedMessages is int &&
+        data.lastDeletedMessages >= 0 &&
+        data.lastDeletedAttachments is int &&
+        data.lastDeletedAttachments >= 0 &&
+        data.lastFreedBytes is int &&
+        data.lastFreedBytes >= 0 &&
+        data.totalRuns is int &&
+        data.totalRuns >= 0 &&
+        data.totalFreedBytes is int &&
+        data.totalFreedBytes >= 0 &&
+        data.updatedBy is string &&
+        isValidId(data.updatedBy) &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidAdminEntry(data, adminId) {
       return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt']) &&
         data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt']) &&
@@ -914,13 +953,16 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(reportId);
     }
 
-    // Platform configuration & announcements (signed-in read; admin write)
+    // Platform configuration, announcements & automated retention policy
     match /adminConfig/{docId} {
-      allow get: if isSignedIn() && isValidId(docId);
+      allow get: if isValidId(docId) && (isAdmin() || (isSignedIn() && docId == 'platform'));
       allow list: if isBootstrappedAdmin();
       allow create, update: if isAdmin() &&
         isValidId(docId) &&
-        isValidAdminConfig(incoming()) &&
+        (
+          (docId == 'retention' && isValidAdminRetentionConfig(incoming())) ||
+          (docId != 'retention' && isValidAdminConfig(incoming()))
+        ) &&
         incoming().updatedBy == request.auth.uid &&
         incoming().updatedAt == request.time;
       allow delete: if false;

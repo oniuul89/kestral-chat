@@ -58,6 +58,12 @@ export interface AdminConversationTelemetry {
   messageBytes: number;
   attachmentCount: number;
   attachmentBytes: number;
+  prunableMessageCount?: number;
+  prunableAttachmentCount?: number;
+  prunableBytes?: number;
+  preservedMessageCount?: number;
+  preservedAttachmentCount?: number;
+  preservedBytes?: number;
   messageTypeCounts: Record<MessageType, number>;
   dailyMessageCounts: Record<string, number>;
 }
@@ -124,6 +130,9 @@ export interface ConversationStorageRankItem {
   messageCount: number;
   attachmentCount: number;
   totalBytes: number;
+  prunableBytes: number;
+  prunableMessages: number;
+  prunableAttachments: number;
 }
 
 export interface AdminStorageSummary {
@@ -133,6 +142,12 @@ export interface AdminStorageSummary {
   messagesBytes: number;
   recordsBytes: number;
   attachmentCount: number;
+  prunableMessageCount: number;
+  prunableAttachmentCount: number;
+  prunableBytes: number;
+  preservedMessageCount: number;
+  preservedAttachmentCount: number;
+  preservedBytes: number;
   categories: StorageCategoryItem[];
   topConversations: ConversationStorageRankItem[];
 }
@@ -349,6 +364,12 @@ export function computeAdminDashboardMetrics(
   let messagesBytes = 0;
   let attachmentsBytes = 0;
   let attachmentCount = 0;
+  let prunableMessageCount = 0;
+  let prunableAttachmentCount = 0;
+  let prunableBytes = 0;
+  let preservedMessageCount = 0;
+  let preservedAttachmentCount = 0;
+  let preservedBytes = 0;
 
   const hasDetailedTelemetry = Object.keys(telemetryByConv).length > 0;
 
@@ -398,6 +419,12 @@ export function computeAdminDashboardMetrics(
       messagesBytes += tel.messageBytes;
       attachmentsBytes += tel.attachmentBytes;
       attachmentCount += tel.attachmentCount;
+      prunableMessageCount += tel.prunableMessageCount ?? 0;
+      prunableAttachmentCount += tel.prunableAttachmentCount ?? 0;
+      prunableBytes += tel.prunableBytes ?? 0;
+      preservedMessageCount += tel.preservedMessageCount ?? 0;
+      preservedAttachmentCount += tel.preservedAttachmentCount ?? 0;
+      preservedBytes += tel.preservedBytes ?? 0;
 
       for (const mType of ['text', 'image', 'audio', 'file', 'system'] as MessageType[]) {
         msgCounts[mType] += tel.messageTypeCounts[mType] ?? 0;
@@ -411,6 +438,9 @@ export function computeAdminDashboardMetrics(
         messageCount: tel.messageCount,
         attachmentCount: tel.attachmentCount,
         totalBytes: convRecordBytes + convAvatarBytes + tel.messageBytes + tel.attachmentBytes,
+        prunableBytes: tel.prunableBytes ?? 0,
+        prunableMessages: tel.prunableMessageCount ?? 0,
+        prunableAttachments: tel.prunableAttachmentCount ?? 0,
       });
     } else {
       if (!hasDetailedTelemetry && c.lastMessageId) {
@@ -425,6 +455,9 @@ export function computeAdminDashboardMetrics(
         messageCount: 0,
         attachmentCount: 0,
         totalBytes: convRecordBytes + convAvatarBytes,
+        prunableBytes: 0,
+        prunableMessages: 0,
+        prunableAttachments: 0,
       });
     }
   }
@@ -533,6 +566,12 @@ export function computeAdminDashboardMetrics(
     messagesBytes,
     recordsBytes,
     attachmentCount,
+    prunableMessageCount,
+    prunableAttachmentCount,
+    prunableBytes,
+    preservedMessageCount,
+    preservedAttachmentCount,
+    preservedBytes,
     categories: [
       {
         id: 'attachments',

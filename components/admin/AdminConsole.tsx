@@ -2,20 +2,19 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowLeft,
   HardDrive,
   LayoutDashboard,
   Loader2,
   LogOut,
-  Menu,
   MessagesSquare,
   Moon,
   RefreshCw,
   SlidersHorizontal,
   Sun,
   Users,
-  X,
 } from 'lucide-react';
 import { KestrelLogo } from '@/components/brand/KestrelLogo';
 import { useTheme } from '@/components/providers/ThemeProvider';
@@ -35,13 +34,22 @@ import {
   type AdminUserRecord,
 } from '@/lib/admin/analytics';
 import {
+  computeRetentionWindow,
+  computeStorageQuotaStatus,
+  DEFAULT_RETENTION_POLICY,
+  type AdminRetentionPolicy,
+} from '@/lib/admin/retention';
+import {
+  adminSaveRetentionPolicy,
   DEFAULT_PLATFORM_CONFIG,
   fetchAdminConversationTelemetry,
   fetchAdminUserEmails,
+  runAdminRetentionCleanup,
   subscribeAdminConversations,
   subscribeAdminReports,
   subscribeAdminUsers,
   subscribePlatformConfig,
+  subscribeRetentionPolicy,
 } from '@/lib/firebase/admin';
 
 export type AdminSectionId = 'overview' | 'users' | 'groups' | 'storage' | 'controls';
@@ -56,7 +64,7 @@ interface AdminConsoleProps {
 const SECTION_META: Record<AdminSectionId, { title: string; subtitle: string }> = {
   overview: {
     title: 'Overview',
-    subtitle: 'Live platform growth, messaging throughput, and storage usage.',
+    subtitle: 'Live platform growth, messaging throughput, and storage headroom.',
   },
   users: {
     title: 'Users',
@@ -68,7 +76,7 @@ const SECTION_META: Record<AdminSectionId, { title: string; subtitle: string }> 
   },
   storage: {
     title: 'Storage & Data',
-    subtitle: 'Estimated Firestore storage breakdown across media, avatars, and messages.',
+    subtitle: 'Quota usage, remaining space, and automated 10-day rolling cleanup.',
   },
   controls: {
     title: 'Moderation & Controls',
@@ -86,7 +94,6 @@ export function AdminConsole({
   const { pushToast } = useToast();
 
   const [activeSection, setActiveSection] = useState<AdminSectionId>('overview');
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [rawUsers, setRawUsers] = useState<AdminUserRecord[]>([]);
   const [userEmailsByUid, setUserEmailsByUid] = useState<Record<string, string>>({});
@@ -95,19 +102,29 @@ export function AdminConsole({
   const [platformConfig, setPlatformConfig] = useState<AdminPlatformConfig>(
     DEFAULT_PLATFORM_CONFIG
   );
+  const [retentionPolicy, setRetentionPolicy] = useState<AdminRetentionPolicy>(
+    DEFAULT_RETENTION_POLICY
+  );
+  const [retentionDocExists, setRetentionDocExists] = useState<boolean | null>(null);
   const [telemetryByConv, setTelemetryByConv] = useState<
     Record<string, AdminConversationTelemetry>
   >({});
 
   const [usersLoaded, setUsersLoaded] = useState(false);
   const [convsLoaded, setConvsLoaded] = useState(false);
+  const [retentionLoaded, setRetentionLoaded] = useState(false);
   const [deepSyncing, setDeepSyncing] = useState(false);
+  const [cleanupRunning, setCleanupRunning] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const usersRef = useRef<AdminUserRecord[]>([]);
   const convsRef = useRef<AdminConversationRecord[]>([]);
+  const retentionRef = useRef<AdminRetentionPolicy>(DEFAULT_RETENTION_POLICY);
   const syncSeqRef = useRef(0);
+  const initializedRetentionRef = useRef(false);
+  const autoCleanupRanRef = useRef(false);
 
   useEffect(() => {
     usersRef.current = rawUsers;
@@ -117,20 +134,42 @@ export function AdminConsole({
     convsRef.current = conversations;
   }, [conversations]);
 
+  useEffect(() => {
+    retentionRef.current = retentionPolicy;
+  }, [retentionPolicy]);
+
+  // Tick wall-clock time every 60s for accurate countdown display without impure render calls
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setNowMs(Date.now());
+    }, 60_000);
+    return () => clearInterval(interval);
+  }, []);
+
   const runDeepTelemetrySync = useCallback(
-    async (nextUsers: AdminUserRecord[], nextConvs: AdminConversationRecord[]) => {
+    async (
+      nextUsers: AdminUserRecord[],
+      nextConvs: AdminConversationRecord[],
+      keepRecentDays: number
+    ) => {
       const seq = ++syncSeqRef.current;
       setDeepSyncing(true);
       try {
+        const syncTime = Date.now();
         const [emails, convTel] = await Promise.all([
           fetchAdminUserEmails(nextUsers.map((u) => u.uid)),
-          fetchAdminConversationTelemetry(nextConvs.map((c) => c.id)),
+          fetchAdminConversationTelemetry(
+            nextConvs.map((c) => c.id),
+            syncTime,
+            keepRecentDays
+          ),
         ]);
         if (syncSeqRef.current !== seq) return;
         setUserEmailsByUid(emails);
         setTelemetryByConv(convTel);
+        setNowMs(syncTime);
         setLastSyncedAt(
-          new Date().toLocaleTimeString('en-US', {
+          new Date(syncTime).toLocaleTimeString('en-US', {
             hour: '2-digit',
             minute: '2-digit',
           })
@@ -144,7 +183,7 @@ export function AdminConsole({
     []
   );
 
-  // Real-time Firestore subscriptions for core collections
+  // Real-time Firestore subscriptions for core collections & policies
   useEffect(() => {
     const unsubUsers = subscribeAdminUsers(
       (items) => {
@@ -178,15 +217,35 @@ export function AdminConsole({
 
     const unsubConfig = subscribePlatformConfig((cfg) => setPlatformConfig(cfg));
 
+    const unsubRetention = subscribeRetentionPolicy((policy, exists) => {
+      setRetentionPolicy(policy);
+      setRetentionDocExists(exists);
+      setRetentionLoaded(true);
+    });
+
     return () => {
       unsubUsers();
       unsubConvs();
       unsubReports();
       unsubConfig();
+      unsubRetention();
     };
   }, []);
 
-  // Stable keys so deep telemetry refreshes cleanly when accounts or threads are added/removed
+  // Bootstrap default 10-day / keep-3-day retention schedule once if not yet stored in Firestore
+  useEffect(() => {
+    if (!retentionLoaded || retentionDocExists !== false || initializedRetentionRef.current) {
+      return;
+    }
+    initializedRetentionRef.current = true;
+    void adminSaveRetentionPolicy(adminUid, DEFAULT_RETENTION_POLICY, DEFAULT_RETENTION_POLICY).catch(
+      () => {
+        // Non-fatal; admin can still save manually
+      }
+    );
+  }, [retentionLoaded, retentionDocExists, adminUid]);
+
+  // Stable keys so deep telemetry refreshes cleanly when accounts, threads, or retention window change
   const userIdsKey = useMemo(
     () =>
       rawUsers
@@ -206,12 +265,24 @@ export function AdminConsole({
   );
 
   useEffect(() => {
-    if (!usersLoaded || !convsLoaded) return;
+    if (!usersLoaded || !convsLoaded || !retentionLoaded) return;
     const timer = setTimeout(() => {
-      void runDeepTelemetrySync(usersRef.current, convsRef.current);
+      void runDeepTelemetrySync(
+        usersRef.current,
+        convsRef.current,
+        retentionRef.current.keepRecentDays
+      );
     }, 120);
     return () => clearTimeout(timer);
-  }, [usersLoaded, convsLoaded, userIdsKey, convIdsKey, runDeepTelemetrySync]);
+  }, [
+    usersLoaded,
+    convsLoaded,
+    retentionLoaded,
+    userIdsKey,
+    convIdsKey,
+    retentionPolicy.keepRecentDays,
+    runDeepTelemetrySync,
+  ]);
 
   const enrichedUsers = useMemo<AdminUserRecord[]>(
     () =>
@@ -223,53 +294,30 @@ export function AdminConsole({
   );
 
   const metrics = useMemo(
-    () => computeAdminDashboardMetrics(enrichedUsers, conversations, reports, telemetryByConv),
-    [enrichedUsers, conversations, reports, telemetryByConv]
+    () =>
+      computeAdminDashboardMetrics(
+        enrichedUsers,
+        conversations,
+        reports,
+        telemetryByConv,
+        nowMs
+      ),
+    [enrichedUsers, conversations, reports, telemetryByConv, nowMs]
   );
 
-  const initialLoading = !usersLoaded || !convsLoaded;
+  const quotaStatus = useMemo(
+    () => computeStorageQuotaStatus(metrics.storageSummary.totalBytes, retentionPolicy.quotaBytes),
+    [metrics.storageSummary.totalBytes, retentionPolicy.quotaBytes]
+  );
 
-  const navItems: {
-    id: AdminSectionId;
-    label: string;
-    icon: React.ComponentType<{ className?: string }>;
-    meta?: string;
-  }[] = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    {
-      id: 'users',
-      label: 'Users',
-      icon: Users,
-      meta: metrics.totalUsers.toLocaleString(),
-    },
-    {
-      id: 'groups',
-      label: 'Groups',
-      icon: MessagesSquare,
-      meta: metrics.groupConversations.toLocaleString(),
-    },
-    {
-      id: 'storage',
-      label: 'Storage & Data',
-      icon: HardDrive,
-      meta: formatStorageBytes(metrics.storageSummary.totalBytes),
-    },
-    {
-      id: 'controls',
-      label: 'Moderation & Controls',
-      icon: SlidersHorizontal,
-      meta: metrics.openReports > 0 ? String(metrics.openReports) : undefined,
-    },
-  ];
-
-  const handleSelectSection = (id: AdminSectionId) => {
-    setActiveSection(id);
-    setMobileNavOpen(false);
-  };
-
-  const handleManualRefresh = () => {
-    void runDeepTelemetrySync(usersRef.current, convsRef.current);
-  };
+  const retentionWindow = useMemo(
+    () =>
+      computeRetentionWindow(retentionPolicy, nowMs, {
+        usedPct: quotaStatus.usedPct,
+        prunableBytes: metrics.storageSummary.prunableBytes,
+      }),
+    [retentionPolicy, nowMs, quotaStatus.usedPct, metrics.storageSummary.prunableBytes]
+  );
 
   const handleNotify = useCallback(
     (title: string, tone: 'info' | 'success' | 'error' = 'info') => {
@@ -278,162 +326,227 @@ export function AdminConsole({
     [pushToast]
   );
 
-  const sidebarContent = (
-    <div className="flex flex-col justify-between h-full py-5 px-3 select-none">
-      <div className="space-y-6">
-        <div className="px-2.5 flex items-center justify-between gap-2">
-          <div>
-            <KestrelLogo size={28} showWordmark />
-            <p className="mt-1 text-[11px] font-medium text-[var(--text-muted)]">
-              Admin Console
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setMobileNavOpen(false)}
-            aria-label="Close navigation menu"
-            className="lg:hidden p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-          >
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
-        </div>
-
-        <nav aria-label="Admin Console Navigation" className="space-y-1">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeSection === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleSelectSection(item.id)}
-                aria-current={isActive ? 'page' : undefined}
-                className={`w-full h-10 px-3 rounded-lg flex items-center justify-between gap-2 text-[13px] transition-colors whitespace-nowrap ${
-                  isActive
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] font-medium'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span className="truncate">{item.label}</span>
-                </span>
-                {item.meta && (
-                  <span className="text-[11px] font-mono-tabular text-[var(--text-muted)] shrink-0">
-                    {item.meta}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-      </div>
-
-      <div className="pt-4 border-t border-[var(--border-hairline)] space-y-2 px-1">
-        <div className="px-2 py-1.5">
-          <p className="text-[11px] font-medium text-[var(--text-muted)]">Signed in as</p>
-          <p className="text-xs font-semibold text-[var(--text-primary)] truncate" title={adminEmail}>
-            {adminEmail}
-          </p>
-        </div>
-
-        <Link
-          href="/"
-          className="w-full h-9 px-2.5 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] flex items-center gap-2 transition-colors"
-        >
-          <ArrowLeft className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span>Open Kestrel Chat</span>
-        </Link>
-
-        <button
-          type="button"
-          disabled={signingOut}
-          onClick={() => void onSignOut()}
-          className="w-full h-9 px-2.5 rounded-lg text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--status-danger)] flex items-center gap-2 transition-colors disabled:opacity-50"
-        >
-          {signingOut ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-          ) : (
-            <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          )}
-          <span>{signingOut ? 'Signing out…' : 'Sign out'}</span>
-        </button>
-      </div>
-    </div>
+  const handleSaveRetentionPolicy = useCallback(
+    async (patch: {
+      enabled: boolean;
+      cycleDays: number;
+      keepRecentDays: number;
+      quotaBytes: number;
+    }) => {
+      await adminSaveRetentionPolicy(adminUid, patch, retentionRef.current);
+      handleNotify(
+        `Retention policy saved (${patch.cycleDays}-day cycle · keeps latest ${patch.keepRecentDays} days).`,
+        'success'
+      );
+    },
+    [adminUid, handleNotify]
   );
+
+  const handleRunRetentionCleanup = useCallback(
+    async (options?: { automatic?: boolean }) => {
+      if (cleanupRunning) return;
+      setCleanupRunning(true);
+      try {
+        const result = await runAdminRetentionCleanup({
+          adminUid,
+          conversationIds: convsRef.current.map((c) => c.id),
+          policy: retentionRef.current,
+        });
+        await runDeepTelemetrySync(
+          usersRef.current,
+          convsRef.current,
+          retentionRef.current.keepRecentDays
+        );
+        const totalRemoved = result.deletedMessages + result.deletedAttachments;
+        if (totalRemoved > 0) {
+          handleNotify(
+            `${options?.automatic ? 'Auto-cleanup' : 'Cleanup'} freed ${formatStorageBytes(result.freedBytes)} (${result.deletedMessages} msgs, ${result.deletedAttachments} files). Recent ${retentionRef.current.keepRecentDays} days kept safe.`,
+            'success'
+          );
+        } else {
+          handleNotify(
+            `${options?.automatic ? 'Scheduled check' : 'Cleanup'} complete — no data older than ${retentionRef.current.keepRecentDays} days found.`,
+            'info'
+          );
+        }
+      } catch (err) {
+        handleNotify(
+          err instanceof Error ? err.message : 'Could not run storage cleanup.',
+          'error'
+        );
+      } finally {
+        setCleanupRunning(false);
+      }
+    },
+    [adminUid, cleanupRunning, handleNotify, runDeepTelemetrySync]
+  );
+
+  // Automatically run rolling cleanup when the 10-day cycle matures (or emergency >=85% threshold)
+  useEffect(() => {
+    if (
+      !usersLoaded ||
+      !convsLoaded ||
+      !retentionLoaded ||
+      deepSyncing ||
+      cleanupRunning ||
+      autoCleanupRanRef.current ||
+      !retentionWindow.isDue
+    ) {
+      return;
+    }
+    autoCleanupRanRef.current = true;
+    const timer = setTimeout(() => {
+      void handleRunRetentionCleanup({ automatic: true });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [
+    usersLoaded,
+    convsLoaded,
+    retentionLoaded,
+    deepSyncing,
+    cleanupRunning,
+    retentionWindow.isDue,
+    handleRunRetentionCleanup,
+  ]);
+
+  const initialLoading = !usersLoaded || !convsLoaded;
+
+  const navItems: {
+    id: AdminSectionId;
+    label: string;
+    shortLabel: string;
+    icon: React.ComponentType<{ className?: string }>;
+    meta?: string;
+  }[] = [
+    { id: 'overview', label: 'Overview', shortLabel: 'Overview', icon: LayoutDashboard },
+    {
+      id: 'users',
+      label: 'Users',
+      shortLabel: 'Users',
+      icon: Users,
+      meta: metrics.totalUsers.toLocaleString(),
+    },
+    {
+      id: 'groups',
+      label: 'Groups',
+      shortLabel: 'Groups',
+      icon: MessagesSquare,
+      meta: metrics.groupConversations.toLocaleString(),
+    },
+    {
+      id: 'storage',
+      label: 'Storage & Data',
+      shortLabel: 'Storage',
+      icon: HardDrive,
+      meta: `${Math.round(quotaStatus.usedPct)}%`,
+    },
+    {
+      id: 'controls',
+      label: 'Moderation',
+      shortLabel: 'Controls',
+      icon: SlidersHorizontal,
+      meta: metrics.openReports > 0 ? String(metrics.openReports) : undefined,
+    },
+  ];
+
+  const handleManualRefresh = () => {
+    void runDeepTelemetrySync(
+      usersRef.current,
+      convsRef.current,
+      retentionRef.current.keepRecentDays
+    );
+  };
 
   return (
     <div
-      className="h-dvh w-full flex overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+      className="min-h-dvh w-full flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]"
       data-testid="admin-console-shell"
     >
-      {/* Desktop Left Sidebar (256px) */}
-      <aside className="hidden lg:flex w-[256px] shrink-0 border-r border-[var(--border-hairline)] bg-[var(--bg-workspace)] flex-col">
-        {sidebarContent}
-      </aside>
-
-      {/* Mobile Navigation Drawer */}
-      {mobileNavOpen && (
-        <div className="lg:hidden fixed inset-0 z-50 flex">
-          <div
-            className="fixed inset-0 bg-black/45"
-            onClick={() => setMobileNavOpen(false)}
-            aria-hidden="true"
-          />
-          <aside className="relative z-10 w-[264px] max-w-[82vw] h-full bg-[var(--bg-workspace)] border-r border-[var(--border-hairline)]">
-            {sidebarContent}
-          </aside>
-        </div>
-      )}
-
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0 min-h-0">
-        {/* Top Breadcrumb Bar */}
-        <header className="h-16 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-4 sm:px-8 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Open navigation menu"
-              className="lg:hidden h-9 w-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center justify-center text-[var(--text-secondary)] shrink-0"
-            >
-              <Menu className="w-4 h-4" aria-hidden="true" />
-            </button>
-
-            <div className="flex items-center gap-2 text-xs sm:text-sm min-w-0">
-              <span className="text-[var(--text-muted)] hidden sm:inline">Kestrel Admin</span>
-              <span className="text-[var(--border-hairline)] hidden sm:inline">/</span>
-              <span className="font-semibold text-[var(--text-primary)] truncate">
-                {SECTION_META[activeSection].title}
-              </span>
-            </div>
+      {/* Sticky Top Navigation Bar */}
+      <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-workspace)]/90 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto h-16 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3">
+          {/* Zone 1: Brand & Admin Identity */}
+          <div className="flex items-center gap-3 min-w-0 shrink-0">
+            <KestrelLogo size={26} showWordmark />
+            <span
+              className="hidden sm:inline-block h-4 w-px bg-[var(--border-hairline)]"
+              aria-hidden="true"
+            />
+            <span className="hidden sm:inline text-xs font-semibold tracking-tight text-[var(--text-secondary)] whitespace-nowrap">
+              Admin Console
+            </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {lastSyncedAt && (
-              <span className="hidden md:inline text-[11px] font-mono-tabular text-[var(--text-muted)] mr-1 whitespace-nowrap">
-                Synced {lastSyncedAt}
-              </span>
-            )}
+          {/* Zone 2: Primary Topbar Navigation (Desktop) */}
+          <nav
+            aria-label="Admin Console Navigation"
+            className="hidden lg:flex items-center gap-0.5 p-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]/90"
+            data-testid="admin-topbar-nav"
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveSection(item.id)}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`relative h-9 px-3.5 rounded-lg inline-flex items-center gap-2 text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isActive
+                      ? 'text-[var(--text-primary)] font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium'
+                  }`}
+                >
+                  {isActive && (
+                    <motion.span
+                      layoutId="admin-topbar-active"
+                      transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                      className="absolute inset-0 rounded-lg bg-[var(--bg-workspace)] border border-[var(--border-hairline)] shadow-2xs"
+                    />
+                  )}
+                  <span className="relative z-10 inline-flex items-center gap-2">
+                    <Icon
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        isActive ? 'text-[var(--accent-primary)]' : ''
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>{item.label}</span>
+                    {item.meta && (
+                      <span className="text-[11px] font-mono-tabular text-[var(--text-muted)]">
+                        {item.meta}
+                      </span>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
 
+          {/* Zone 3: Quick Actions */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               disabled={deepSyncing}
               onClick={handleManualRefresh}
-              className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0"
+              title={lastSyncedAt ? `Last synced ${lastSyncedAt}` : 'Refresh metrics'}
+              className="h-9 px-2.5 sm:px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 ${deepSyncing ? 'animate-spin text-[var(--accent-primary)]' : ''}`}
+                className={`w-3.5 h-3.5 ${
+                  deepSyncing ? 'animate-spin text-[var(--accent-primary)]' : ''
+                }`}
                 aria-hidden="true"
               />
-              <span className="hidden sm:inline">{deepSyncing ? 'Syncing…' : 'Refresh'}</span>
+              <span className="hidden xl:inline">{deepSyncing ? 'Syncing…' : 'Refresh'}</span>
             </button>
 
             <button
               type="button"
               onClick={toggleTheme}
               aria-label={`Switch to ${resolvedTheme === 'dark' ? 'light' : 'dark'} mode`}
-              className="h-9 w-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors shrink-0"
+              className="h-9 w-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] flex items-center justify-center transition-colors shrink-0 cursor-pointer"
             >
               {resolvedTheme === 'dark' ? (
                 <Sun className="w-4 h-4" aria-hidden="true" />
@@ -441,14 +554,81 @@ export function AdminConsole({
                 <Moon className="w-4 h-4" aria-hidden="true" />
               )}
             </button>
-          </div>
-        </header>
 
-        {/* Scrollable Section Viewport */}
-        <main className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 sm:py-8">
-          <div className="max-w-6xl mx-auto space-y-6">
-            <div className="space-y-1">
-              <h1 className="font-display text-2xl font-bold tracking-tight text-[var(--text-primary)]">
+            <Link
+              href="/"
+              className="h-9 px-2.5 sm:px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline">Chat</span>
+            </Link>
+
+            <button
+              type="button"
+              disabled={signingOut}
+              onClick={() => void onSignOut()}
+              title={`Signed in as ${adminEmail}`}
+              className="h-9 px-2.5 sm:px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--status-danger)]/10 hover:border-[var(--status-danger)]/35 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--status-danger)] inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {signingOut ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+              ) : (
+                <LogOut className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span className="hidden md:inline">{signingOut ? 'Signing out…' : 'Sign out'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Compact Mobile / Tablet Horizontal Navigation Strip */}
+        <nav
+          aria-label="Admin Console Mobile Navigation"
+          className="lg:hidden border-t border-[var(--border-hairline)] bg-[var(--bg-workspace)] px-3 py-1.5 overflow-x-auto"
+        >
+          <div className="flex items-center gap-1 min-w-max">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeSection === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveSection(item.id)}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`relative h-8 px-3 rounded-lg inline-flex items-center gap-1.5 text-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isActive
+                      ? 'text-[var(--accent-primary)] font-semibold'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium'
+                  }`}
+                >
+                  {isActive && (
+                    <motion.span
+                      layoutId="admin-topbar-mobile-active"
+                      transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                      className="absolute inset-0 rounded-lg bg-[var(--accent-soft)]"
+                    />
+                  )}
+                  <span className="relative z-10 inline-flex items-center gap-1.5">
+                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{item.shortLabel}</span>
+                    {item.meta && (
+                      <span className="text-[10px] font-mono-tabular opacity-80">{item.meta}</span>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      </header>
+
+      {/* Main Content Workspace */}
+      <main className="flex-1 w-full px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+        <div className="max-w-7xl mx-auto space-y-6">
+          {/* Section Heading Bar */}
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-1 border-b border-[var(--border-hairline)]/70">
+            <div className="space-y-1 pb-3">
+              <h1 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-[var(--text-primary)] leading-tight">
                 {SECTION_META[activeSection].title}
               </h1>
               <p className="text-xs sm:text-sm text-[var(--text-secondary)]">
@@ -456,27 +636,41 @@ export function AdminConsole({
               </p>
             </div>
 
-            {streamError && (
-              <div
-                role="alert"
-                className="rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger)]/10 px-4 py-3 text-xs font-medium text-[var(--status-danger)]"
-              >
-                {streamError}
-              </div>
-            )}
+            <div className="pb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--text-muted)] font-mono-tabular">
+              <span>{adminEmail}</span>
+              {lastSyncedAt && <span>Synced {lastSyncedAt}</span>}
+            </div>
+          </div>
 
-            {initialLoading ? (
-              <div className="py-20 flex flex-col items-center justify-center gap-3 text-xs text-[var(--text-secondary)]">
-                <Loader2 className="w-6 h-6 animate-spin text-[var(--accent-primary)]" />
-                <span>Loading Kestrel Firestore metrics…</span>
-              </div>
-            ) : (
-              <>
+          {streamError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger)]/10 px-4 py-3 text-xs font-medium text-[var(--status-danger)]"
+            >
+              {streamError}
+            </div>
+          )}
+
+          {initialLoading ? (
+            <div className="py-24 flex flex-col items-center justify-center gap-3 text-xs text-[var(--text-secondary)]">
+              <Loader2 className="w-6 h-6 animate-spin text-[var(--accent-primary)]" />
+              <span>Loading Kestrel Firestore metrics…</span>
+            </div>
+          ) : (
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={activeSection}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              >
                 {activeSection === 'overview' && (
                   <AdminOverviewSection
                     metrics={metrics}
                     telemetryByConv={telemetryByConv}
                     deepSyncing={deepSyncing}
+                    retentionPolicy={retentionPolicy}
                     onNavigate={(sec) => setActiveSection(sec)}
                   />
                 )}
@@ -512,7 +706,16 @@ export function AdminConsole({
                   />
                 )}
 
-                {activeSection === 'storage' && <AdminStorageSection metrics={metrics} />}
+                {activeSection === 'storage' && (
+                  <AdminStorageSection
+                    metrics={metrics}
+                    retentionPolicy={retentionPolicy}
+                    nowMs={nowMs}
+                    cleanupRunning={cleanupRunning}
+                    onSaveRetentionPolicy={handleSaveRetentionPolicy}
+                    onRunCleanupNow={() => handleRunRetentionCleanup({ automatic: false })}
+                  />
+                )}
 
                 {activeSection === 'controls' && (
                   <AdminControlsSection
@@ -523,11 +726,11 @@ export function AdminConsole({
                     onNotify={handleNotify}
                   />
                 )}
-              </>
-            )}
-          </div>
-        </main>
-      </div>
+              </motion.div>
+            </AnimatePresence>
+          )}
+        </div>
+      </main>
     </div>
   );
 }

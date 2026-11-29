@@ -58,4 +58,11 @@ test('firestore.rules protects conversation attachments and restricts calls to a
   assert.match(rulesSource, /data\.callKind\s*==\s*'audio'/);
 });
 
+test('firestore.rules validates admin retention policy with keepRecentDays < cycleDays and admin-only writes', () => {
+  assert.match(rulesSource, /function\s+isValidAdminRetentionConfig\(data\)/);
+  assert.match(rulesSource, /data\.keepRecentDays\s*<\s*data\.cycleDays/);
+  assert.match(rulesSource, /docId\s*==\s*'retention'\s*&&\s*isValidAdminRetentionConfig\(incoming\(\)\)/);
+});
+
+
 

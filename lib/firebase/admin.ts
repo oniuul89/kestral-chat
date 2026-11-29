@@ -26,6 +26,15 @@ import {
   type AdminReportStatus,
   type AdminUserRecord,
 } from '@/lib/admin/analytics';
+import {
+  DAY_MS,
+  DEFAULT_RETENTION_KEEP_DAYS,
+  DEFAULT_RETENTION_POLICY,
+  isTimestampOlderThanCutoff,
+  sanitizeRetentionPolicyInput,
+  type AdminRetentionPolicy,
+  type RetentionCleanupResult,
+} from '@/lib/admin/retention';
 import type { MessageType } from '@/types/messaging';
 
 function toIso(ts: unknown): string {
@@ -84,6 +93,61 @@ export function subscribePlatformConfig(
     },
     () => {
       onChange(DEFAULT_PLATFORM_CONFIG);
+    }
+  );
+}
+
+export function subscribeRetentionPolicy(
+  onChange: (policy: AdminRetentionPolicy, exists: boolean) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'adminConfig', 'retention'),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange(DEFAULT_RETENTION_POLICY, false);
+        return;
+      }
+      const d = snap.data() as Record<string, unknown>;
+      const sanitized = sanitizeRetentionPolicyInput({
+        enabled: d.enabled !== false,
+        cycleDays: typeof d.cycleDays === 'number' ? d.cycleDays : undefined,
+        keepRecentDays: typeof d.keepRecentDays === 'number' ? d.keepRecentDays : undefined,
+        quotaBytes: typeof d.quotaBytes === 'number' ? d.quotaBytes : undefined,
+      });
+      onChange(
+        {
+          ...sanitized,
+          lastRunAt: toOptionalIso(d.lastRunAt),
+          nextRunAt: toOptionalIso(d.nextRunAt),
+          lastDeletedMessages:
+            typeof d.lastDeletedMessages === 'number' && Number.isFinite(d.lastDeletedMessages)
+              ? Math.max(0, Math.round(d.lastDeletedMessages))
+              : 0,
+          lastDeletedAttachments:
+            typeof d.lastDeletedAttachments === 'number' &&
+            Number.isFinite(d.lastDeletedAttachments)
+              ? Math.max(0, Math.round(d.lastDeletedAttachments))
+              : 0,
+          lastFreedBytes:
+            typeof d.lastFreedBytes === 'number' && Number.isFinite(d.lastFreedBytes)
+              ? Math.max(0, Math.round(d.lastFreedBytes))
+              : 0,
+          totalRuns:
+            typeof d.totalRuns === 'number' && Number.isFinite(d.totalRuns)
+              ? Math.max(0, Math.round(d.totalRuns))
+              : 0,
+          totalFreedBytes:
+            typeof d.totalFreedBytes === 'number' && Number.isFinite(d.totalFreedBytes)
+              ? Math.max(0, Math.round(d.totalFreedBytes))
+              : 0,
+          updatedBy: String(d.updatedBy || ''),
+          updatedAt: toOptionalIso(d.updatedAt),
+        },
+        true
+      );
+    },
+    () => {
+      onChange(DEFAULT_RETENTION_POLICY, false);
     }
   );
 }
@@ -255,11 +319,12 @@ export async function fetchAdminUserEmails(
 
 export async function fetchAdminConversationTelemetry(
   conversationIds: string[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  keepRecentDays: number = DEFAULT_RETENTION_KEEP_DAYS
 ): Promise<Record<string, AdminConversationTelemetry>> {
-  const dayMs = 24 * 60 * 60 * 1000;
-  const cutoff24h = nowMs - dayMs;
-  const cutoff7d = nowMs - 7 * dayMs;
+  const cutoff24h = nowMs - DAY_MS;
+  const cutoff7d = nowMs - 7 * DAY_MS;
+  const retentionCutoffMs = nowMs - Math.max(1, Math.round(keepRecentDays)) * DAY_MS;
 
   const entries = await runInBatches(conversationIds, 6, async (conversationId) => {
     const messageTypeCounts: Record<MessageType, number> = {
@@ -278,6 +343,12 @@ export async function fetchAdminConversationTelemetry(
     let messageBytes = 0;
     let attachmentCount = 0;
     let attachmentBytes = 0;
+    let prunableMessageCount = 0;
+    let prunableAttachmentCount = 0;
+    let prunableBytes = 0;
+    let preservedMessageCount = 0;
+    let preservedAttachmentCount = 0;
+    let preservedBytes = 0;
 
     try {
       const [membersSnap, messagesSnap, attachmentsSnap] = await Promise.all([
@@ -304,7 +375,7 @@ export async function fetchAdminConversationTelemetry(
           dailyMessageCounts[dayKey] = (dailyMessageCounts[dayKey] ?? 0) + 1;
         }
 
-        messageBytes += estimateUtf8Bytes({
+        const msgBytes = estimateUtf8Bytes({
           id: msgDoc.id,
           senderId: d.senderId,
           senderName: d.senderName,
@@ -312,14 +383,34 @@ export async function fetchAdminConversationTelemetry(
           messageType: mType,
           attachments: d.attachments,
         });
+        messageBytes += msgBytes;
+
+        if (isTimestampOlderThanCutoff(ms, retentionCutoffMs)) {
+          prunableMessageCount += 1;
+          prunableBytes += msgBytes;
+        } else {
+          preservedMessageCount += 1;
+          preservedBytes += msgBytes;
+        }
       }
 
       attachmentCount = attachmentsSnap.size;
       for (const attDoc of attachmentsSnap.docs) {
         const d = attDoc.data() as Record<string, unknown>;
-        const fileSize = typeof d.fileSize === 'number' && Number.isFinite(d.fileSize) ? d.fileSize : 0;
+        const fileSize =
+          typeof d.fileSize === 'number' && Number.isFinite(d.fileSize) ? d.fileSize : 0;
         const inlineSize = typeof d.inlineData === 'string' ? estimateUtf8Bytes(d.inlineData) : 0;
-        attachmentBytes += Math.max(fileSize, inlineSize);
+        const attBytes = Math.max(fileSize, inlineSize);
+        attachmentBytes += attBytes;
+
+        const attMs = Date.parse(toIso(d.createdAt));
+        if (isTimestampOlderThanCutoff(attMs, retentionCutoffMs)) {
+          prunableAttachmentCount += 1;
+          prunableBytes += attBytes;
+        } else {
+          preservedAttachmentCount += 1;
+          preservedBytes += attBytes;
+        }
       }
     } catch {
       // Soft fallback per conversation so one inaccessible thread never breaks the dashboard
@@ -334,6 +425,12 @@ export async function fetchAdminConversationTelemetry(
       messageBytes,
       attachmentCount,
       attachmentBytes,
+      prunableMessageCount,
+      prunableAttachmentCount,
+      prunableBytes,
+      preservedMessageCount,
+      preservedAttachmentCount,
+      preservedBytes,
       messageTypeCounts,
       dailyMessageCounts,
     };
@@ -527,4 +624,224 @@ export async function adminSavePlatformConfig(
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function adminSaveRetentionPolicy(
+  adminUid: string,
+  patch: {
+    enabled?: boolean;
+    cycleDays?: number;
+    keepRecentDays?: number;
+    quotaBytes?: number;
+  },
+  existing: AdminRetentionPolicy = DEFAULT_RETENTION_POLICY
+): Promise<void> {
+  const sanitized = sanitizeRetentionPolicyInput({
+    enabled: patch.enabled ?? existing.enabled,
+    cycleDays: patch.cycleDays ?? existing.cycleDays,
+    keepRecentDays: patch.keepRecentDays ?? existing.keepRecentDays,
+    quotaBytes: patch.quotaBytes ?? existing.quotaBytes,
+  });
+
+  const nowMs = Date.now();
+  const parsedLast = existing.lastRunAt ? Date.parse(existing.lastRunAt) : Number.NaN;
+  const parsedNext = existing.nextRunAt ? Date.parse(existing.nextRunAt) : Number.NaN;
+  const cycleChanged = sanitized.cycleDays !== existing.cycleDays;
+
+  let nextRunMs: number;
+  if (!cycleChanged && Number.isFinite(parsedNext) && parsedNext > 0) {
+    nextRunMs = parsedNext;
+  } else if (Number.isFinite(parsedLast) && parsedLast > 0) {
+    nextRunMs = parsedLast + sanitized.cycleDays * DAY_MS;
+  } else {
+    nextRunMs = nowMs + sanitized.cycleDays * DAY_MS;
+  }
+
+  const path = 'adminConfig/retention';
+  try {
+    await setDoc(doc(db, 'adminConfig', 'retention'), {
+      enabled: sanitized.enabled,
+      cycleDays: sanitized.cycleDays,
+      keepRecentDays: sanitized.keepRecentDays,
+      quotaBytes: sanitized.quotaBytes,
+      lastRunAt:
+        Number.isFinite(parsedLast) && parsedLast > 0 ? Timestamp.fromMillis(parsedLast) : null,
+      nextRunAt: Timestamp.fromMillis(nextRunMs),
+      lastDeletedMessages: Math.max(0, Math.round(existing.lastDeletedMessages || 0)),
+      lastDeletedAttachments: Math.max(0, Math.round(existing.lastDeletedAttachments || 0)),
+      lastFreedBytes: Math.max(0, Math.round(existing.lastFreedBytes || 0)),
+      totalRuns: Math.max(0, Math.round(existing.totalRuns || 0)),
+      totalFreedBytes: Math.max(0, Math.round(existing.totalFreedBytes || 0)),
+      updatedBy: clampStr(adminUid, 128),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function runAdminRetentionCleanup(params: {
+  adminUid: string;
+  conversationIds: string[];
+  policy: AdminRetentionPolicy;
+  nowMs?: number;
+}): Promise<RetentionCleanupResult> {
+  const { adminUid, conversationIds, policy } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const sanitized = sanitizeRetentionPolicyInput({
+    enabled: policy.enabled,
+    cycleDays: policy.cycleDays,
+    keepRecentDays: policy.keepRecentDays,
+    quotaBytes: policy.quotaBytes,
+  });
+
+  const cutoffMs = nowMs - sanitized.keepRecentDays * DAY_MS;
+
+  let deletedMessages = 0;
+  let deletedAttachments = 0;
+  let deletedChunks = 0;
+  let deletedReactions = 0;
+  let deletedCallSignals = 0;
+  let freedBytes = 0;
+  let preservedMessages = 0;
+  let preservedAttachments = 0;
+
+  await runInBatches(conversationIds, 4, async (conversationId) => {
+    // 1. Prune messages strictly older than cutoffMs (keep recent keepRecentDays untouched)
+    try {
+      const messagesSnap = await getDocs(
+        collection(db, 'conversations', conversationId, 'messages')
+      );
+      const expiredMessages: typeof messagesSnap.docs = [];
+      for (const msgDoc of messagesSnap.docs) {
+        const d = msgDoc.data() as Record<string, unknown>;
+        const ms = Date.parse(toIso(d.createdAt));
+        if (isTimestampOlderThanCutoff(ms, cutoffMs)) {
+          expiredMessages.push(msgDoc);
+          freedBytes += estimateUtf8Bytes({
+            id: msgDoc.id,
+            senderId: d.senderId,
+            senderName: d.senderName,
+            body: d.body,
+            messageType: d.messageType,
+            attachments: d.attachments,
+          });
+        } else {
+          preservedMessages += 1;
+        }
+      }
+      await runInBatches(expiredMessages, 10, async (msgDoc) => {
+        await deleteDoc(msgDoc.ref);
+        deletedMessages += 1;
+      });
+    } catch {
+      // Continue remaining conversations safely
+    }
+
+    // 2. Prune shared media/file/audio attachments & their binary chunks strictly older than cutoffMs
+    try {
+      const attachmentsSnap = await getDocs(
+        collection(db, 'conversations', conversationId, 'attachments')
+      );
+      const expiredAttachments: typeof attachmentsSnap.docs = [];
+      for (const attDoc of attachmentsSnap.docs) {
+        const d = attDoc.data() as Record<string, unknown>;
+        const ms = Date.parse(toIso(d.createdAt));
+        if (isTimestampOlderThanCutoff(ms, cutoffMs)) {
+          expiredAttachments.push(attDoc);
+          const fileSize =
+            typeof d.fileSize === 'number' && Number.isFinite(d.fileSize) ? d.fileSize : 0;
+          const inlineSize =
+            typeof d.inlineData === 'string' ? estimateUtf8Bytes(d.inlineData) : 0;
+          freedBytes += Math.max(fileSize, inlineSize);
+        } else {
+          preservedAttachments += 1;
+        }
+      }
+      await runInBatches(expiredAttachments, 4, async (attDoc) => {
+        const chunksSnap = await getDocs(
+          collection(db, 'conversations', conversationId, 'attachments', attDoc.id, 'chunks')
+        );
+        await runInBatches(chunksSnap.docs, 8, async (chunkDoc) => {
+          await deleteDoc(chunkDoc.ref);
+          deletedChunks += 1;
+        });
+        await deleteDoc(attDoc.ref);
+        deletedAttachments += 1;
+      });
+    } catch {
+      // Continue safely
+    }
+
+    // 3. Prune expired message reactions strictly older than cutoffMs
+    try {
+      const reactionsSnap = await getDocs(
+        collection(db, 'conversations', conversationId, 'reactions')
+      );
+      const expiredReactions = reactionsSnap.docs.filter((docSnap) => {
+        const d = docSnap.data() as Record<string, unknown>;
+        return isTimestampOlderThanCutoff(Date.parse(toIso(d.createdAt)), cutoffMs);
+      });
+      await runInBatches(expiredReactions, 10, async (docSnap) => {
+        freedBytes += estimateUtf8Bytes(docSnap.data());
+        await deleteDoc(docSnap.ref);
+        deletedReactions += 1;
+      });
+    } catch {
+      // Continue safely
+    }
+
+    // 4. Prune stale call signaling records strictly older than cutoffMs
+    try {
+      const callsSnap = await getDocs(collection(db, 'conversations', conversationId, 'calls'));
+      const expiredCalls = callsSnap.docs.filter((docSnap) => {
+        const d = docSnap.data() as Record<string, unknown>;
+        return isTimestampOlderThanCutoff(Date.parse(toIso(d.createdAt)), cutoffMs);
+      });
+      await runInBatches(expiredCalls, 10, async (docSnap) => {
+        freedBytes += estimateUtf8Bytes(docSnap.data());
+        await deleteDoc(docSnap.ref);
+        deletedCallSignals += 1;
+      });
+    } catch {
+      // Continue safely
+    }
+  });
+
+  const roundedFreed = Math.max(0, Math.round(freedBytes));
+  const nextRunMs = nowMs + sanitized.cycleDays * DAY_MS;
+
+  const path = 'adminConfig/retention';
+  try {
+    await setDoc(doc(db, 'adminConfig', 'retention'), {
+      enabled: sanitized.enabled,
+      cycleDays: sanitized.cycleDays,
+      keepRecentDays: sanitized.keepRecentDays,
+      quotaBytes: sanitized.quotaBytes,
+      lastRunAt: Timestamp.fromMillis(nowMs),
+      nextRunAt: Timestamp.fromMillis(nextRunMs),
+      lastDeletedMessages: deletedMessages,
+      lastDeletedAttachments: deletedAttachments,
+      lastFreedBytes: roundedFreed,
+      totalRuns: Math.max(0, Math.round((policy.totalRuns || 0) + 1)),
+      totalFreedBytes: Math.max(0, Math.round((policy.totalFreedBytes || 0) + roundedFreed)),
+      updatedBy: clampStr(adminUid, 128),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+
+  return {
+    deletedMessages,
+    deletedAttachments,
+    deletedChunks,
+    deletedReactions,
+    deletedCallSignals,
+    freedBytes: roundedFreed,
+    preservedMessages,
+    preservedAttachments,
+    ranAtIso: new Date(nowMs).toISOString(),
+    nextRunAtIso: new Date(nextRunMs).toISOString(),
+  };
 }
