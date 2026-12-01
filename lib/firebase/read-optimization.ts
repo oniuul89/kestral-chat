@@ -338,3 +338,50 @@ export function writeCachedAdminTelemetry<TTelemetry>(options: {
     // Ignore storage quota or private-mode errors
   }
 }
+
+export const DEFAULT_GROUP_MEMBERS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export const ATTACHMENT_CACHE_NAME = 'kestrel-attachments-v1';
+
+/**
+ * Prevents the N^2 group receipt storm (50 recipients writing lastDeliveredAt/lastReadAt
+ * to shared /members/{uid} docs on every single message). Shared member receipt writes
+ * are strictly limited to 1-on-1 direct chats.
+ */
+export function shouldWriteSharedMemberReceipt(
+  conversationType: 'direct' | 'group' | null | undefined
+): boolean {
+  return conversationType === 'direct';
+}
+
+/**
+ * Restricts real-time typing indicators to 1-on-1 direct chats so large groups never
+ * burn thousands of reads from ephemeral typing pulses.
+ */
+export function shouldEnableTypingIndicators(
+  conversationType: 'direct' | 'group' | null | undefined
+): boolean {
+  return conversationType === 'direct';
+}
+
+/**
+ * Only 1-on-1 direct chats (2 member docs) maintain a live onSnapshot on /members
+ * for instant blue ticks. Groups load members once via TTL cache and refresh on mutation.
+ */
+export function shouldSubscribeLiveMembers(
+  conversationType: 'direct' | 'group' | null | undefined
+): boolean {
+  return conversationType === 'direct';
+}
+
+/**
+ * Converts a Firestore attachment URI (`kestrel-att://<convId>/<attId>`) into a
+ * valid synthetic HTTPS URL for browser Cache Storage (`caches.open(...)`).
+ */
+export function buildAttachmentCacheRequestKey(url: string): string | null {
+  if (!url || !url.startsWith('kestrel-att://')) return null;
+  const rest = url.slice('kestrel-att://'.length).trim();
+  const [conversationId, attachmentId] = rest.split('/');
+  if (!conversationId || !attachmentId) return null;
+  return `https://kestrel-attachment.local/v1/${encodeURIComponent(conversationId)}/${encodeURIComponent(attachmentId)}`;
+}
+

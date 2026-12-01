@@ -22,7 +22,10 @@ import { auth, db } from './client';
 import { handleFirestoreError, OperationType } from './errors';
 import {
   DEFAULT_BLOCK_CACHE_TTL_MS,
+  DEFAULT_GROUP_MEMBERS_CACHE_TTL_MS,
   DEFAULT_PROFILE_CACHE_TTL_MS,
+  shouldSubscribeLiveMembers,
+  shouldWriteSharedMemberReceipt,
   TtlDocCache,
 } from './read-optimization';
 import { computeMessageDeliveryStatus } from '@/lib/messaging/receipts';
@@ -100,14 +103,94 @@ const peerBlockCache = new TtlDocCache<boolean>({
   maxEntries: 200,
 });
 
+const groupMembersCache = new TtlDocCache<ConversationMemberItem[]>({
+  ttlMs: DEFAULT_GROUP_MEMBERS_CACHE_TTL_MS,
+  maxEntries: 100,
+});
+
 const liveMembersCache = new Map<string, ConversationMemberItem[]>();
 const liveDeliveredCache = new Map<string, Map<string, string | null>>();
 
 export function clearReadOptimizationCaches(): void {
   userProfileCache.clear();
   peerBlockCache.clear();
+  groupMembersCache.clear();
   liveMembersCache.clear();
   liveDeliveredCache.clear();
+}
+
+export function invalidateCachedGroupMembers(conversationId: string): void {
+  if (!conversationId) return;
+  groupMembersCache.invalidate(conversationId);
+  liveMembersCache.delete(conversationId);
+}
+
+function mapRawMemberDocsToItems(
+  rawDocs: Array<{ id: string; data: Record<string, unknown> }>,
+  currentUid: string
+): { items: ConversationMemberItem[]; deliveredMap: Map<string, string | null> } {
+  const deliveredMap = new Map<string, string | null>();
+  const items: ConversationMemberItem[] = rawDocs.map(({ id, data: m }) => {
+    deliveredMap.set(id, toOptionalIso(m.lastDeliveredAt));
+    const peerRaw = userProfileCache.get(id) ?? undefined;
+    const showOnline = peerRaw ? peerRaw.showOnline !== false : true;
+    const showLastSeen = peerRaw ? peerRaw.showLastSeen !== false : true;
+    const profileDisplayName = String((peerRaw?.displayName ?? m.displayName) || 'User');
+    const rawGroupNickname =
+      typeof m.groupNickname === 'string' && m.groupNickname.trim()
+        ? m.groupNickname.trim()
+        : null;
+    return {
+      userId: id,
+      username: String((peerRaw?.username ?? m.username) || 'user'),
+      displayName: rawGroupNickname || profileDisplayName,
+      profileDisplayName,
+      groupNickname: rawGroupNickname,
+      avatarUrl:
+        peerRaw !== undefined
+          ? peerRaw.avatarUrl
+            ? String(peerRaw.avatarUrl)
+            : null
+          : m.avatarUrl
+            ? String(m.avatarUrl)
+            : null,
+      bio: peerRaw ? String(peerRaw.bio || '') : '',
+      role: (m.role as MemberRole) || 'member',
+      joinedAt: toIso(m.joinedAt),
+      lastReadAt: toOptionalIso(m.lastReadAt),
+      lastSeenAt: showLastSeen && peerRaw ? toOptionalIso(peerRaw.lastSeenAt) : null,
+      isOnline:
+        id === currentUid
+          ? true
+          : showOnline && peerRaw
+            ? Boolean(peerRaw.isOnline)
+            : false,
+    };
+  });
+  return { items, deliveredMap };
+}
+
+export async function refreshConversationMembers(
+  conversationId: string,
+  currentUid: string,
+  options?: { force?: boolean }
+): Promise<ConversationMemberItem[]> {
+  if (options?.force) {
+    groupMembersCache.invalidate(conversationId);
+  }
+  const items = await groupMembersCache.getOrFetch(conversationId, async () => {
+    const snap = await getDocs(collection(db, 'conversations', conversationId, 'members'));
+    const rawDocs = snap.docs.map((d) => ({
+      id: d.id,
+      data: d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
+    }));
+    const { items: mapped, deliveredMap } = mapRawMemberDocsToItems(rawDocs, currentUid);
+    liveMembersCache.set(conversationId, mapped);
+    liveDeliveredCache.set(conversationId, deliveredMap);
+    return mapped;
+  });
+  liveMembersCache.set(conversationId, items);
+  return items;
 }
 
 export function invalidateCachedUserProfile(uid: string): void {
@@ -1161,7 +1244,6 @@ export function subscribeUserConversations(
   const peerBlockedMe = new Map<string, boolean>();
 
   const convUnsubs = new Map<string, Unsubscribe>();
-  const fetchedMembersForConv = new Map<string, number>();
   const requestedProfiles = new Set<string>();
   const requestedBlockChecks = new Set<string>();
 
@@ -1383,70 +1465,9 @@ export function subscribeUserConversations(
     }
   };
 
-  // Load members once per conversation via getDocs (served from IndexedDB cache when
-  // unchanged) instead of opening N permanent live member listeners across background chats.
-  // The currently open chat maintains its own single live member listener in
-  // subscribeConversationMessages.
-  const loadConversationMembersOnce = (cid: string, memberCountHint: number) => {
-    const prevHint = fetchedMembersForConv.get(cid);
-    if (prevHint !== undefined && prevHint === memberCountHint) return;
-    fetchedMembersForConv.set(cid, memberCountHint);
-
-    void getDocs(collection(db, 'conversations', cid, 'members'))
-      .then((snap) => {
-        if (disposed) return;
-        const deliveredMap = new Map<string, string | null>();
-        const items: ConversationMemberItem[] = snap.docs.map((d) => {
-          const m = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
-          deliveredMap.set(d.id, toOptionalIso(m.lastDeliveredAt));
-          if (d.id !== currentUid) {
-            ensureCachedUserProfile(d.id, false);
-          }
-          const peerRaw = peerProfiles.get(d.id) ?? userProfileCache.get(d.id) ?? undefined;
-          const showOnline = peerRaw ? peerRaw.showOnline !== false : true;
-          const showLastSeen = peerRaw ? peerRaw.showLastSeen !== false : true;
-          const profileDisplayName = String((peerRaw?.displayName ?? m.displayName) || 'User');
-          const rawGroupNickname =
-            typeof m.groupNickname === 'string' && m.groupNickname.trim()
-              ? m.groupNickname.trim()
-              : null;
-          return {
-            userId: d.id,
-            username: String((peerRaw?.username ?? m.username) || 'user'),
-            displayName: rawGroupNickname || profileDisplayName,
-            profileDisplayName,
-            groupNickname: rawGroupNickname,
-            avatarUrl:
-              peerRaw !== undefined
-                ? peerRaw.avatarUrl
-                  ? String(peerRaw.avatarUrl)
-                  : null
-                : m.avatarUrl
-                  ? String(m.avatarUrl)
-                  : null,
-            bio: peerRaw ? String(peerRaw.bio || '') : '',
-            role: (m.role as MemberRole) || 'member',
-            joinedAt: toIso(m.joinedAt),
-            lastReadAt: toOptionalIso(m.lastReadAt),
-            lastSeenAt: showLastSeen && peerRaw ? toOptionalIso(peerRaw.lastSeenAt) : null,
-            isOnline:
-              d.id === currentUid
-                ? true
-                : showOnline && peerRaw
-                  ? Boolean(peerRaw.isOnline)
-                  : false,
-          };
-        });
-        memberDocs.set(cid, items);
-        memberDeliveredMap.set(cid, deliveredMap);
-        emit();
-      })
-      .catch(() => {
-        // Non-fatal soft fallback for background conversation member list
-        fetchedMembersForConv.delete(cid);
-      });
-  };
-
+  // Lazy sidebar loading: NEVER fetch /conversations/{cid}/members for background chats
+  // on initial load. Sidebar renders directly from /conversations/{cid} metadata + cached
+  // direct peer profiles; members are loaded only when a conversation is opened.
   const ensureConversationListeners = (cid: string, peerUserId: string) => {
     if (!convUnsubs.has(cid)) {
       const cPath = `conversations/${cid}`;
@@ -1463,11 +1484,6 @@ export function subscribeUserConversations(
               >;
               convDocs.set(cid, convData);
               convPending.set(cid, snap.metadata.hasPendingWrites);
-              const countHint =
-                typeof convData.memberCount === 'number' && Number.isFinite(convData.memberCount)
-                  ? convData.memberCount
-                  : 0;
-              loadConversationMembersOnce(cid, countHint);
               emit();
             }
           },
@@ -1503,7 +1519,6 @@ export function subscribeUserConversations(
           convPending.delete(existingId);
           memberDocs.delete(existingId);
           memberDeliveredMap.delete(existingId);
-          fetchedMembersForConv.delete(existingId);
           convUnsubs.get(existingId)?.();
           convUnsubs.delete(existingId);
         }
@@ -1529,7 +1544,8 @@ export function subscribeConversationMessages(
   clearedBefore: string | null,
   messageLimit: number,
   onChange: (messages: MessageItem[], hasMore: boolean) => void,
-  onMembersChange?: (members: ConversationMemberItem[]) => void
+  onMembersChange?: (members: ConversationMemberItem[]) => void,
+  conversationType: 'direct' | 'group' = 'direct'
 ): Unsubscribe {
   let rawMessageDocs: Array<{ id: string; data: Record<string, unknown>; pending: boolean }> = [];
   let rawReactions: Array<Record<string, unknown>> = [];
@@ -1702,7 +1718,7 @@ export function subscribeConversationMessages(
   const reactPath = `conversations/${conversationId}/reactions`;
   const reactQuery = query(
     collection(db, 'conversations', conversationId, 'reactions'),
-    limit(150)
+    limit(80)
   );
   const unsubReact = onSnapshot(
     reactQuery,
@@ -1716,64 +1732,56 @@ export function subscribeConversationMessages(
     }
   );
 
-  const memPath = `conversations/${conversationId}/members`;
-  const unsubMembers = onSnapshot(
-    collection(db, 'conversations', conversationId, 'members'),
-    (snap) => {
-      memberDocs = snap.docs.map((d) => ({
-        id: d.id,
-        data: d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
-      }));
-      const deliveredMap = new Map<string, string | null>();
-      const mappedMembers: ConversationMemberItem[] = memberDocs.map(({ id, data: m }) => {
-        deliveredMap.set(id, toOptionalIso(m.lastDeliveredAt));
-        const peerRaw = userProfileCache.get(id) ?? undefined;
-        const showOnline = peerRaw ? peerRaw.showOnline !== false : true;
-        const showLastSeen = peerRaw ? peerRaw.showLastSeen !== false : true;
-        const profileDisplayName = String((peerRaw?.displayName ?? m.displayName) || 'User');
-        const rawGroupNickname =
-          typeof m.groupNickname === 'string' && m.groupNickname.trim()
-            ? m.groupNickname.trim()
-            : null;
-        return {
-          userId: id,
-          username: String((peerRaw?.username ?? m.username) || 'user'),
-          displayName: rawGroupNickname || profileDisplayName,
-          profileDisplayName,
-          groupNickname: rawGroupNickname,
-          avatarUrl:
-            peerRaw !== undefined
-              ? peerRaw.avatarUrl
-                ? String(peerRaw.avatarUrl)
-                : null
-              : m.avatarUrl
-                ? String(m.avatarUrl)
-                : null,
-          bio: peerRaw ? String(peerRaw.bio || '') : '',
-          role: (m.role as MemberRole) || 'member',
-          joinedAt: toIso(m.joinedAt),
-          lastReadAt: toOptionalIso(m.lastReadAt),
-          lastSeenAt: showLastSeen && peerRaw ? toOptionalIso(peerRaw.lastSeenAt) : null,
-          isOnline:
-            id === currentUid
-              ? true
-              : showOnline && peerRaw
-                ? Boolean(peerRaw.isOnline)
-                : false,
-        };
-      });
-      liveMembersCache.set(conversationId, mappedMembers);
-      liveDeliveredCache.set(conversationId, deliveredMap);
-      if (onMembersChange) {
-        onMembersChange(mappedMembers);
+  let unsubMembers: Unsubscribe = () => undefined;
+
+  if (shouldSubscribeLiveMembers(conversationType)) {
+    // Direct chats (2 docs): live member listener preserves instant 1-on-1 blue ticks
+    const memPath = `conversations/${conversationId}/members`;
+    unsubMembers = onSnapshot(
+      collection(db, 'conversations', conversationId, 'members'),
+      (snap) => {
+        memberDocs = snap.docs.map((d) => ({
+          id: d.id,
+          data: d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
+        }));
+        const { items: mappedMembers, deliveredMap } = mapRawMemberDocsToItems(
+          memberDocs,
+          currentUid
+        );
+        liveMembersCache.set(conversationId, mappedMembers);
+        liveDeliveredCache.set(conversationId, deliveredMap);
+        if (onMembersChange) {
+          onMembersChange(mappedMembers);
+        }
+        scheduleEmit();
+      },
+      (error) => {
+        if (!auth.currentUser) return;
+        handleFirestoreError(error, OperationType.LIST, memPath);
       }
-      scheduleEmit();
-    },
-    (error) => {
-      if (!auth.currentUser) return;
-      handleFirestoreError(error, OperationType.LIST, memPath);
-    }
-  );
+    );
+  } else {
+    // Group chats: load members once via 10-min TTL cache (eliminates N^2 member fan-out reads)
+    void refreshConversationMembers(conversationId, currentUid)
+      .then((mappedMembers) => {
+        if (disposed) return;
+        memberDocs = mappedMembers.map((m) => ({
+          id: m.userId,
+          data: {
+            displayName: m.displayName,
+            username: m.username,
+            avatarUrl: m.avatarUrl ?? '',
+            role: m.role,
+            groupNickname: m.groupNickname ?? '',
+          },
+        }));
+        if (onMembersChange) {
+          onMembersChange(mappedMembers);
+        }
+        scheduleEmit();
+      })
+      .catch(() => undefined);
+  }
 
   return () => {
     disposed = true;
@@ -1943,13 +1951,18 @@ export async function toggleMessageReaction(
 
 export async function markConversationRead(
   conversationId: string,
-  userId: string
+  userId: string,
+  conversationType: 'direct' | 'group' = 'direct'
 ): Promise<void> {
   const batch = writeBatch(db);
-  batch.update(doc(db, 'conversations', conversationId, 'members', userId), {
-    lastDeliveredAt: serverTimestamp(),
-    lastReadAt: serverTimestamp(),
-  });
+  // Only write shared member read/delivered timestamps for 1-on-1 direct chats.
+  // Group chats only update the user's own conversation index to prevent N^2 receipt storms.
+  if (shouldWriteSharedMemberReceipt(conversationType)) {
+    batch.update(doc(db, 'conversations', conversationId, 'members', userId), {
+      lastDeliveredAt: serverTimestamp(),
+      lastReadAt: serverTimestamp(),
+    });
+  }
   batch.update(doc(db, 'users', userId, 'conversations', conversationId), {
     markedUnread: false,
     lastReadAt: serverTimestamp(),
@@ -1964,8 +1977,12 @@ export async function markConversationRead(
 
 export async function markConversationDelivered(
   conversationId: string,
-  userId: string
+  userId: string,
+  conversationType: 'direct' | 'group' = 'direct'
 ): Promise<void> {
+  if (!shouldWriteSharedMemberReceipt(conversationType)) {
+    return;
+  }
   try {
     await updateDoc(doc(db, 'conversations', conversationId, 'members', userId), {
       lastDeliveredAt: serverTimestamp(),
@@ -2134,6 +2151,7 @@ export async function manageGroupMember(
       handleFirestoreError(error, OperationType.DELETE, memberRef.path);
     }
   }
+  invalidateCachedGroupMembers(conversationId);
 }
 
 /**
@@ -2168,12 +2186,9 @@ export async function updateGroupMemberNickname(
       let profileName = String(data.displayName || 'User');
       if (d.id !== userId && !custom) {
         try {
-          const userSnap = await getDoc(doc(db, 'users', d.id));
-          if (userSnap.exists()) {
-            const uData = userSnap.data() as Record<string, unknown>;
-            if (typeof uData.displayName === 'string' && uData.displayName.trim()) {
-              profileName = uData.displayName.trim();
-            }
+          const uData = await getCachedUserProfileRaw(d.id);
+          if (uData && typeof uData.displayName === 'string' && uData.displayName.trim()) {
+            profileName = uData.displayName.trim();
           }
         } catch {
           // Fall back to member snapshot displayName
@@ -2196,7 +2211,7 @@ export async function updateGroupMemberNickname(
   const memberRef = doc(db, 'conversations', conversationId, 'members', userId);
 
   try {
-    return await runTransaction(db, async (tx) => {
+    const result = await runTransaction(db, async (tx) => {
       const memberSnap = await tx.get(memberRef);
       if (!memberSnap.exists()) {
         throw new Error('You are no longer a member of this group.');
@@ -2265,6 +2280,8 @@ export async function updateGroupMemberNickname(
 
       return validation.normalized;
     });
+    invalidateCachedGroupMembers(conversationId);
+    return result;
   } catch (error) {
     if (
       error instanceof Error &&
@@ -2376,9 +2393,9 @@ export async function sendCallSignal(
     );
   }
 
-  const path = `conversations/${conversationId}/calls/${signalId}`;
+  const path = `users/${targetUserId}/incomingCalls/${signalId}`;
   try {
-    await setDoc(doc(db, 'conversations', conversationId, 'calls', signalId), {
+    await setDoc(doc(db, 'users', targetUserId, 'incomingCalls', signalId), {
       id: signalId,
       conversationId,
       fromUserId: caller.id,
@@ -2403,6 +2420,110 @@ const SIGNAL_SORT_PRIORITY: Record<string, number> = {
   reject: 4,
   hangup: 5,
 };
+
+/**
+ * Single per-user WebRTC call signaling inbox listener (`/users/{uid}/incomingCalls`).
+ * Replaces up to 20 per-conversation `/calls` listeners with 1 zero-rule-read listener
+ * while delivering instant calls across ALL direct conversations.
+ */
+export function subscribeIncomingCallSignals(
+  currentUid: string,
+  onSignal: (sig: {
+    id: string;
+    conversationId: string;
+    fromUserId: string;
+    fromDisplayName: string;
+    fromAvatarUrl: string | null;
+    signal: Record<string, unknown>;
+  }) => void
+): Unsubscribe {
+  const seen = new Set<string>();
+  let initialSnapshotHandled = false;
+  const cleanupTimers: ReturnType<typeof setTimeout>[] = [];
+  const path = `users/${currentUid}/incomingCalls`;
+  const callsQuery = query(
+    collection(db, 'users', currentUid, 'incomingCalls'),
+    limit(25)
+  );
+
+  const unsub = onSnapshot(
+    callsQuery,
+    (snap) => {
+      const isInitialSnapshot = !initialSnapshotHandled;
+      initialSnapshotHandled = true;
+
+      const addedDocs = snap
+        .docChanges()
+        .filter((change) => change.type === 'added')
+        .map((change) => {
+          const d = change.doc;
+          const data = d.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>;
+          const kind = String(data.kind || '');
+          const createdIso = toOptionalIso(data.createdAt);
+          const createdAtMs = createdIso ? new Date(createdIso).getTime() : null;
+          return { id: d.id, data, kind, createdAtMs };
+        });
+
+      addedDocs.sort((a, b) => {
+        const pa = SIGNAL_SORT_PRIORITY[a.kind] ?? 10;
+        const pb = SIGNAL_SORT_PRIORITY[b.kind] ?? 10;
+        if (pa !== pb) return pa - pb;
+        return (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0);
+      });
+
+      for (const item of addedDocs) {
+        if (seen.has(item.id)) continue;
+        if (String(item.data.targetUserId || '') !== currentUid) continue;
+        seen.add(item.id);
+
+        if (
+          item.kind === 'offer' &&
+          !shouldAcceptIncomingCallOffer({
+            isInitialSnapshot,
+            createdAtMs: item.createdAtMs,
+          })
+        ) {
+          void deleteDoc(doc(db, 'users', currentUid, 'incomingCalls', item.id)).catch(
+            () => undefined
+          );
+          continue;
+        }
+
+        const deleteDelayMs = item.kind === 'offer' ? 6000 : 2500;
+        const timer = setTimeout(() => {
+          void deleteDoc(doc(db, 'users', currentUid, 'incomingCalls', item.id)).catch(
+            () => undefined
+          );
+        }, deleteDelayMs);
+        cleanupTimers.push(timer);
+
+        const payload = (item.data.payload as Record<string, unknown>) || {};
+        onSignal({
+          id: item.id,
+          conversationId: String(item.data.conversationId || ''),
+          fromUserId: String(item.data.fromUserId || ''),
+          fromDisplayName: String(item.data.fromDisplayName || 'Caller'),
+          fromAvatarUrl: item.data.fromAvatarUrl ? String(item.data.fromAvatarUrl) : null,
+          signal: {
+            kind: item.kind,
+            callKind: String(item.data.callKind || 'audio'),
+            ...payload,
+          },
+        });
+      }
+    },
+    (error) => {
+      if (!auth.currentUser) return;
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+
+  return () => {
+    for (const t of cleanupTimers) clearTimeout(t);
+    cleanupTimers.length = 0;
+    unsub();
+  };
+}
 
 export function subscribeCallSignals(
   conversationId: string,
@@ -2444,7 +2565,6 @@ export function subscribeCallSignals(
           return { id: d.id, data, kind, createdAtMs };
         });
 
-      // Process offer/answer before ICE candidates when multiple signals land in one snapshot
       addedDocs.sort((a, b) => {
         const pa = SIGNAL_SORT_PRIORITY[a.kind] ?? 10;
         const pb = SIGNAL_SORT_PRIORITY[b.kind] ?? 10;
@@ -2457,8 +2577,6 @@ export function subscribeCallSignals(
         if (String(item.data.targetUserId || '') !== currentUid) continue;
         seen.add(item.id);
 
-        // Skip stale offers left over from previous sessions ONLY on the initial page-load
-        // snapshot; live incoming offers are never rejected due to device clock skew.
         if (
           item.kind === 'offer' &&
           !shouldAcceptIncomingCallOffer({
@@ -2472,8 +2590,6 @@ export function subscribeCallSignals(
           continue;
         }
 
-        // Delay Firestore cleanup slightly so if the same user is signed in on multiple
-        // devices/tabs, all devices receive the incoming offer before it is deleted.
         const deleteDelayMs = item.kind === 'offer' ? 6000 : 2500;
         const timer = setTimeout(() => {
           void deleteDoc(doc(db, 'conversations', conversationId, 'calls', item.id)).catch(

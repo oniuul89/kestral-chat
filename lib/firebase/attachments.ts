@@ -6,6 +6,10 @@ import {
 } from 'firebase/firestore';
 import { db } from './client';
 import {
+  ATTACHMENT_CACHE_NAME,
+  buildAttachmentCacheRequestKey,
+} from './read-optimization';
+import {
   base64ToBytes,
   buildDataAttachmentUrl,
   buildFirestoreAttachmentUrl,
@@ -25,6 +29,42 @@ import type { AttachmentItem } from '@/types/messaging';
 const resolvedBlobUrlCache = new Map<string, string>();
 const inFlightLoads = new Map<string, Promise<string>>();
 
+async function readPersistentAttachmentBlob(url: string): Promise<Blob | null> {
+  if (typeof window === 'undefined' || !('caches' in window)) return null;
+  const cacheKey = buildAttachmentCacheRequestKey(url);
+  if (!cacheKey) return null;
+  try {
+    const cache = await window.caches.open(ATTACHMENT_CACHE_NAME);
+    const response = await cache.match(cacheKey);
+    if (!response) return null;
+    return await response.blob();
+  } catch {
+    return null;
+  }
+}
+
+async function writePersistentAttachmentBlob(
+  url: string,
+  blob: Blob,
+  mimeType: string
+): Promise<void> {
+  if (typeof window === 'undefined' || !('caches' in window)) return;
+  const cacheKey = buildAttachmentCacheRequestKey(url);
+  if (!cacheKey) return;
+  try {
+    const cache = await window.caches.open(ATTACHMENT_CACHE_NAME);
+    const response = new Response(blob, {
+      headers: {
+        'Content-Type': mimeType || blob.type || 'application/octet-stream',
+        'Cache-Control': 'public, max-age=31536000, immutable',
+      },
+    });
+    await cache.put(cacheKey, response);
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
+
 const RASTER_OPTIMIZE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const IMAGE_OPTIMIZE_THRESHOLD_BYTES = 140 * 1024;
 const IMAGE_PASS1_MAX_DIM = 1280;
@@ -40,6 +80,7 @@ export function primeAttachmentBlobUrl(url: string, blob: Blob): string {
   if (existing) return existing;
   const objectUrl = URL.createObjectURL(blob);
   resolvedBlobUrlCache.set(url, objectUrl);
+  void writePersistentAttachmentBlob(url, blob, blob.type);
   return objectUrl;
 }
 
@@ -398,8 +439,14 @@ export async function loadFirestoreAttachment(
   const existingLoad = inFlightLoads.get(url);
   if (existingLoad) return existingLoad;
 
-  const loadPromise = fetchFirestoreAttachmentBytes(url, fallbackMimeType)
-    .then(({ bytes, mimeType }) => {
+  const loadPromise = readPersistentAttachmentBlob(url)
+    .then(async (diskBlob) => {
+      if (diskBlob && diskBlob.size > 0) {
+        const objectUrl = URL.createObjectURL(diskBlob);
+        resolvedBlobUrlCache.set(url, objectUrl);
+        return objectUrl;
+      }
+      const { bytes, mimeType } = await fetchFirestoreAttachmentBytes(url, fallbackMimeType);
       const blob = new Blob([bytes.slice()], { type: mimeType });
       return primeAttachmentBlobUrl(url, blob);
     })

@@ -634,6 +634,37 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(conversationId) &&
           (request.auth.uid == userId || isConversationAdmin(conversationId) || isAdmin());
       }
+
+      // Per-user WebRTC Call Signaling Inbox (Zero get/exists on list — 1 listener per user)
+      match /incomingCalls/{signalId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(signalId) &&
+          (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(signalId) &&
+          isValidId(incoming().conversationId) &&
+          isValidCallSignal(incoming(), incoming().conversationId, signalId) &&
+          incoming().fromUserId == request.auth.uid &&
+          incoming().targetUserId == userId &&
+          incoming().fromUserId != userId &&
+          incoming().createdAt == request.time &&
+          isConversationMember(incoming().conversationId) &&
+          exists(/databases/$(database)/documents/conversations/$(incoming().conversationId)/members/$(userId)) &&
+          isNotBlocked(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(signalId) &&
+          (
+            isAdmin() ||
+            isOwner(userId) ||
+            existing().fromUserId == request.auth.uid
+          );
+      }
     }
 
     // Conversations & Subcollections (Master Gate: /conversations/{conversationId}/members/{uid})

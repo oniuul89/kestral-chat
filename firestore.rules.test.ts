@@ -71,6 +71,23 @@ test('firestore.rules secures per-group unique nicknames isolated to group conve
   assert.match(rulesSource, /existing\(\)\.userId\s*==\s*request\.auth\.uid/);
 });
 
+test('firestore.rules secures per-user incomingCalls inbox with owner-only list and conversation membership gate on create', () => {
+  assert.match(rulesSource, /match\s+\/incomingCalls\/\{signalId\}/);
+  assert.match(
+    rulesSource,
+    /match\s+\/incomingCalls\/\{signalId\}[\s\S]*?allow\s+list:\s*if\s+isOwner\(userId\)\s*\|\|\s*isAdmin\(\);/
+  );
+  assert.match(
+    rulesSource,
+    /match\s+\/incomingCalls\/\{signalId\}[\s\S]*?incoming\(\)\.targetUserId\s*==\s*userId/
+  );
+  assert.match(
+    rulesSource,
+    /match\s+\/incomingCalls\/\{signalId\}[\s\S]*?isConversationMember\(incoming\(\)\.conversationId\)/
+  );
+});
+
+
 
 
 

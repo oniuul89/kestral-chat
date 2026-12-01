@@ -39,6 +39,7 @@ import {
   manageGroupMember,
   markConversationDelivered,
   markConversationRead,
+  refreshConversationMembers,
   sendCallSignal,
   sendMessage,
   setTypingIndicator,
@@ -46,9 +47,9 @@ import {
   submitAbuseReport,
   subscribeActivePeerProfile,
   subscribeBlockIds,
-  subscribeCallSignals,
   subscribeContactIds,
   subscribeConversationMessages,
+  subscribeIncomingCallSignals,
   subscribeTypingIndicators,
   subscribeUserConversations,
   toggleBlock,
@@ -58,8 +59,9 @@ import {
   updateGroupMemberNickname,
 } from '@/lib/firebase/messaging';
 import {
-  filterCallableConversationIds,
+  shouldEnableTypingIndicators,
   shouldMarkInitialConversationDelivered,
+  shouldWriteSharedMemberReceipt,
 } from '@/lib/firebase/read-optimization';
 import { copyFirestoreAttachmentToConversation } from '@/lib/firebase/attachments';
 import {
@@ -77,7 +79,6 @@ import {
 } from '@/lib/messaging/alerts';
 import { doesMessageMentionUser } from '@/lib/messaging/mentions';
 import {
-  buildStableConversationIdsKey,
   getLatestIncomingMessageId,
   mergeMessagesWithOptimistic,
   reconcileActiveGroupId,
@@ -111,7 +112,7 @@ interface MessagingWorkspaceProps {
   initialTab?: string;
 }
 
-const DEFAULT_MSG_LIMIT = 30;
+const DEFAULT_MSG_LIMIT = 25;
 
 export function MessagingWorkspace({
   initialUser,
@@ -188,7 +189,6 @@ export function MessagingWorkspace({
   const lastMarkedReadMsgIdByConvRef = useRef<Map<string, string>>(new Map());
   const lastMarkedDeliveredMsgIdByConvRef = useRef<Map<string, string>>(new Map());
   const playedMentionSoundIdsRef = useRef<Set<string>>(new Set());
-  const callSignalUnsubsRef = useRef<Map<string, () => void>>(new Map());
   const initialConvSyncDoneRef = useRef(false);
   const sessionStartedAtRef = useRef<number>(0);
   const pendingSelectConvRef = useRef<{ id: string; type: 'direct' | 'group' } | null>(null);
@@ -534,6 +534,7 @@ export function MessagingWorkspace({
 
           if (!initialConvSyncDoneRef.current) {
             if (
+              shouldWriteSharedMemberReceipt(c.type) &&
               shouldMarkInitialConversationDelivered({
                 currentUserId: user.id,
                 lastMessageSenderId: lm.senderId,
@@ -544,15 +545,18 @@ export function MessagingWorkspace({
               lastMarkedDeliveredMsgIdByConvRef.current.get(c.id) !== lm.id
             ) {
               lastMarkedDeliveredMsgIdByConvRef.current.set(c.id, lm.id);
-              void markConversationDelivered(c.id, user.id);
+              void markConversationDelivered(c.id, user.id, c.type);
             }
             continue;
           }
 
           if (prevLastId !== lm.id && lm.senderId !== user.id) {
-            if (lastMarkedDeliveredMsgIdByConvRef.current.get(c.id) !== lm.id) {
+            if (
+              shouldWriteSharedMemberReceipt(c.type) &&
+              lastMarkedDeliveredMsgIdByConvRef.current.get(c.id) !== lm.id
+            ) {
               lastMarkedDeliveredMsgIdByConvRef.current.set(c.id, lm.id);
-              void markConversationDelivered(c.id, user.id);
+              void markConversationDelivered(c.id, user.id, c.type);
             }
             if (lm.messageType !== 'system') {
               const incomingTargets = [lm.senderId];
@@ -680,10 +684,11 @@ export function MessagingWorkspace({
     }
   }, [contactsLoaded, conversations, user.id, autoSaveContacts]);
 
+  const activeConvType: 'direct' | 'group' = activeConversation?.type ?? 'direct';
   const activeClearedBefore = activeConvId ? clearedBeforeByConv[activeConvId] ?? null : null;
   const activeLimit = activeConvId ? limitByConv[activeConvId] ?? DEFAULT_MSG_LIMIT : DEFAULT_MSG_LIMIT;
 
-  // Subscribe to messages, reactions, receipts, and typing for active conversation
+  // Subscribe to messages, reactions, receipts, and (for direct chats only) typing indicators
   useEffect(() => {
     if (!activeConvId) return;
 
@@ -740,7 +745,7 @@ export function MessagingWorkspace({
           latestIncomingId
         ) {
           lastMarkedReadMsgIdByConvRef.current.set(activeConvId, latestIncomingId);
-          void markConversationRead(activeConvId, user.id);
+          void markConversationRead(activeConvId, user.id, activeConvType);
         }
         if (contactsLoadedRef.current && msgs.length > 0) {
           const msgSenders = collectAutoContactCandidatesFromMessages({
@@ -767,12 +772,15 @@ export function MessagingWorkspace({
             };
           })
         );
-      }
+      },
+      activeConvType
     );
 
-    const unsubTyping = subscribeTypingIndicators(activeConvId, user.id, (names) => {
-      setTypingUsersByConv((prev) => ({ ...prev, [activeConvId]: names }));
-    });
+    const unsubTyping = shouldEnableTypingIndicators(activeConvType)
+      ? subscribeTypingIndicators(activeConvId, user.id, (names) => {
+          setTypingUsersByConv((prev) => ({ ...prev, [activeConvId]: names }));
+        })
+      : () => undefined;
 
     const handleReturnVisible = () => {
       if (document.visibilityState !== 'visible') return;
@@ -787,7 +795,7 @@ export function MessagingWorkspace({
         latestIncomingId
       ) {
         lastMarkedReadMsgIdByConvRef.current.set(activeConvId, latestIncomingId);
-        void markConversationRead(activeConvId, user.id);
+        void markConversationRead(activeConvId, user.id, activeConvType);
       }
     };
 
@@ -798,7 +806,7 @@ export function MessagingWorkspace({
       unsubTyping();
       document.removeEventListener('visibilitychange', handleReturnVisible);
     };
-  }, [activeConvId, activeClearedBefore, activeLimit, user.id, triggerMentionSoundOnce]);
+  }, [activeConvId, activeConvType, activeClearedBefore, activeLimit, user.id, triggerMentionSoundOnce]);
 
   // Attach a single live profile listener ONLY for the active direct chat's peer
   // so online/last-seen stays real-time in the open conversation without 120 background listeners.
@@ -834,128 +842,51 @@ export function MessagingWorkspace({
     );
   }, [activeDirectPeerId, user.id]);
 
-  // Incrementally maintain persistent WebRTC call listeners for recent DIRECT conversations only
-  // (groups do not support 1-on-1 calls; sorted key avoids listener churn on sidebar reorder)
-  const stableConversationIdsKey = useMemo(
-    () =>
-      buildStableConversationIdsKey(
-        filterCallableConversationIds(conversations, {
-          activeConversationId: activeConvId,
-        })
-      ),
-    [conversations, activeConvId]
-  );
-
+  // Single per-user WebRTC call signaling inbox listener (/users/{uid}/incomingCalls)
+  // Replaces up to 20 per-conversation listeners with 1 zero-rule-read listener.
   useEffect(() => {
-    const activeIds = new Set(stableConversationIdsKey.split(',').filter(Boolean));
-    const unsubsMap = callSignalUnsubsRef.current;
+    return subscribeIncomingCallSignals(
+      user.id,
+      ({ id, conversationId, fromUserId, fromDisplayName, fromAvatarUrl, signal }) => {
+        if (signal.kind === 'offer' && signal.sdp) {
+          if (fromUserId && fromUserId !== user.id) {
+            autoSaveContactsRef.current([fromUserId], { forceOnActiveInteraction: true });
+          }
+          const incomingCallId =
+            typeof signal.callId === 'string' && signal.callId ? signal.callId : id;
+          const currentCall = activeCallRef.current;
+          const effectiveStatus = callOverlayStatusRef.current ?? currentCall?.status;
+          const decision = decideIncomingOfferAction({
+            currentUserId: user.id,
+            currentCall: currentCall
+              ? {
+                  callId: currentCall.callId,
+                  peerUserId: currentCall.peerUserId,
+                  direction: currentCall.direction,
+                  status: effectiveStatus ?? currentCall.status,
+                }
+              : null,
+            incomingCallId,
+            incomingFromUserId: fromUserId,
+            isIceRestart: signal.iceRestart === true,
+          });
 
-    // Remove listeners only for conversations the user is no longer in
-    for (const [cid, unsub] of Array.from(unsubsMap.entries())) {
-      if (!activeIds.has(cid)) {
-        unsub();
-        unsubsMap.delete(cid);
-      }
-    }
-
-    // Attach listeners only for newly discovered conversations
-    for (const cid of activeIds) {
-      if (unsubsMap.has(cid)) continue;
-      const unsub = subscribeCallSignals(
-        cid,
-        user.id,
-        ({ id, conversationId, fromUserId, fromDisplayName, fromAvatarUrl, signal }) => {
-          if (signal.kind === 'offer' && signal.sdp) {
-            if (fromUserId && fromUserId !== user.id) {
-              autoSaveContactsRef.current([fromUserId], { forceOnActiveInteraction: true });
-            }
-            const incomingCallId =
-              typeof signal.callId === 'string' && signal.callId ? signal.callId : id;
-            const currentCall = activeCallRef.current;
-            const effectiveStatus = callOverlayStatusRef.current ?? currentCall?.status;
-            const decision = decideIncomingOfferAction({
-              currentUserId: user.id,
-              currentCall: currentCall
-                ? {
-                    callId: currentCall.callId,
-                    peerUserId: currentCall.peerUserId,
-                    direction: currentCall.direction,
-                    status: effectiveStatus ?? currentCall.status,
-                  }
-                : null,
-              incomingCallId,
-              incomingFromUserId: fromUserId,
-              isIceRestart: signal.iceRestart === true,
-            });
-
-            if (decision === 'reply-busy') {
-              // Keep the ongoing call completely undisturbed and tell the new caller line is busy
-              void sendCallSignal(conversationId, userRef.current, fromUserId, {
-                kind: 'busy',
-                callId: incomingCallId,
-                callKind: 'audio',
-                reason: 'busy',
-              }).catch(() => undefined);
-              pushToastRef.current({
-                title: `${fromDisplayName} tried to call`,
-                description: 'Line busy — you are already on another call',
-                tone: 'info',
-              });
-              return;
-            }
-
-            if (decision === 'forward-renegotiate') {
-              setIncomingCallSignals((prev) => [
-                ...prev.slice(-63),
-                {
-                  id,
-                  conversationId,
-                  fromUserId,
-                  fromDisplayName,
-                  fromAvatarUrl,
-                  signal,
-                  receivedAt: Date.now(),
-                },
-              ]);
-              return;
-            }
-
-            if (decision === 'ignore-duplicate' || decision === 'resolve-glare-keep-outgoing') {
-              return;
-            }
-
-            if (decision === 'resolve-glare-accept' && currentCall) {
-              void sendCallSignal(currentCall.conversationId, userRef.current, currentCall.peerUserId, {
-                kind: 'hangup',
-                callId: currentCall.callId,
-                callKind: 'audio',
-              }).catch(() => undefined);
-            }
-
-            const resolvedCallerAvatar =
-              fromAvatarUrl ||
-              conversationsRef.current
-                .find((c) => c.id === conversationId)
-                ?.members.find((m) => m.userId === fromUserId)?.avatarUrl ||
-              conversationsRef.current.find((c) => c.peerUser?.id === fromUserId)?.peerUser
-                ?.avatarUrl ||
-              null;
-
-            const nextSession: ActiveCallSession = {
+          if (decision === 'reply-busy') {
+            void sendCallSignal(conversationId, userRef.current, fromUserId, {
+              kind: 'busy',
               callId: incomingCallId,
-              conversationId,
-              peerUserId: fromUserId,
-              peerName: fromDisplayName,
-              peerAvatarUrl: resolvedCallerAvatar,
               callKind: 'audio',
-              direction: 'incoming',
-              status: 'ringing',
-              offer: signal.sdp as RTCSessionDescriptionInit,
-            };
-            activeCallRef.current = nextSession;
-            callOverlayStatusRef.current = 'ringing';
-            setActiveCall(nextSession);
-          } else {
+              reason: 'busy',
+            }).catch(() => undefined);
+            pushToastRef.current({
+              title: `${fromDisplayName} tried to call`,
+              description: 'Line busy — you are already on another call',
+              tone: 'info',
+            });
+            return;
+          }
+
+          if (decision === 'forward-renegotiate') {
             setIncomingCallSignals((prev) => [
               ...prev.slice(-63),
               {
@@ -968,20 +899,60 @@ export function MessagingWorkspace({
                 receivedAt: Date.now(),
               },
             ]);
+            return;
           }
-        }
-      );
-      unsubsMap.set(cid, unsub);
-    }
-  }, [stableConversationIdsKey, user.id]);
 
-  // Tear down all call listeners on unmount or user change
-  useEffect(() => {
-    const unsubsMap = callSignalUnsubsRef.current;
-    return () => {
-      for (const unsub of unsubsMap.values()) unsub();
-      unsubsMap.clear();
-    };
+          if (decision === 'ignore-duplicate' || decision === 'resolve-glare-keep-outgoing') {
+            return;
+          }
+
+          if (decision === 'resolve-glare-accept' && currentCall) {
+            void sendCallSignal(currentCall.conversationId, userRef.current, currentCall.peerUserId, {
+              kind: 'hangup',
+              callId: currentCall.callId,
+              callKind: 'audio',
+            }).catch(() => undefined);
+          }
+
+          const resolvedCallerAvatar =
+            fromAvatarUrl ||
+            conversationsRef.current
+              .find((c) => c.id === conversationId)
+              ?.members.find((m) => m.userId === fromUserId)?.avatarUrl ||
+            conversationsRef.current.find((c) => c.peerUser?.id === fromUserId)?.peerUser
+              ?.avatarUrl ||
+            null;
+
+          const nextSession: ActiveCallSession = {
+            callId: incomingCallId,
+            conversationId,
+            peerUserId: fromUserId,
+            peerName: fromDisplayName,
+            peerAvatarUrl: resolvedCallerAvatar,
+            callKind: 'audio',
+            direction: 'incoming',
+            status: 'ringing',
+            offer: signal.sdp as RTCSessionDescriptionInit,
+          };
+          activeCallRef.current = nextSession;
+          callOverlayStatusRef.current = 'ringing';
+          setActiveCall(nextSession);
+        } else {
+          setIncomingCallSignals((prev) => [
+            ...prev.slice(-63),
+            {
+              id,
+              conversationId,
+              fromUserId,
+              fromDisplayName,
+              fromAvatarUrl,
+              signal,
+              receivedAt: Date.now(),
+            },
+          ]);
+        }
+      }
+    );
   }, [user.id]);
 
   const handleConsumeCallSignals = useCallback((consumedIds: string[]) => {
@@ -1084,7 +1055,7 @@ export function MessagingWorkspace({
       if (conv.lastMessage && conv.lastMessage.senderId !== user.id) {
         lastMarkedReadMsgIdByConvRef.current.set(id, conv.lastMessage.id);
       }
-      void markConversationRead(id, user.id);
+      void markConversationRead(id, user.id, conv.type);
     }
   };
 
@@ -1632,6 +1603,7 @@ export function MessagingWorkspace({
                   onSendMessage={handleSendMessage}
                   onSaveEdit={handleSaveEdit}
                   onTypingSignal={(isTyping) => {
+                    if (!shouldEnableTypingIndicators(activeConversation.type)) return;
                     void setTypingIndicator(
                       activeConversation.id,
                       user,
@@ -1752,15 +1724,27 @@ export function MessagingWorkspace({
                 onOpenReport={(targetUserId) => setReportUserId(targetUserId)}
                 onGroupAction={async (payload) => {
                   try {
-                    await manageGroupMember(activeConversation.id, payload);
+                    const targetConvId = activeConversation.id;
+                    await manageGroupMember(targetConvId, payload);
                     if (payload.action === 'remove' && payload.targetUserId === user.id) {
                       setInfoOpen(false);
                       setOpenNicknameOnInfo(false);
                       setActiveInboxConvId((curr) =>
-                        curr === activeConversation.id ? null : curr
+                        curr === targetConvId ? null : curr
                       );
                       setActiveGroupConvId((curr) =>
-                        curr === activeConversation.id ? null : curr
+                        curr === targetConvId ? null : curr
+                      );
+                    } else {
+                      const refreshed = await refreshConversationMembers(targetConvId, user.id, {
+                        force: true,
+                      });
+                      setConversations((prev) =>
+                        prev.map((c) => {
+                          if (c.id !== targetConvId) return c;
+                          const myMember = refreshed.find((m) => m.userId === user.id);
+                          return { ...c, members: refreshed, myRole: myMember?.role || c.myRole };
+                        })
                       );
                     }
                   } catch (err) {
@@ -1781,10 +1765,19 @@ export function MessagingWorkspace({
                   );
                 }}
                 onUpdateMyGroupNickname={async (nickname) => {
+                  const targetConvId = activeConversation.id;
                   const saved = await updateGroupMemberNickname(
-                    activeConversation.id,
+                    targetConvId,
                     user.id,
                     nickname
+                  );
+                  const refreshed = await refreshConversationMembers(targetConvId, user.id, {
+                    force: true,
+                  });
+                  setConversations((prev) =>
+                    prev.map((c) =>
+                      c.id === targetConvId ? { ...c, members: refreshed } : c
+                    )
                   );
                   setOpenNicknameOnInfo(false);
                   pushToast({

@@ -915,6 +915,10 @@
       "schema": { "$ref": "#/entities/UserConversationIndex" },
       "description": "Per-user conversation index and personal mute/pin/read state."
     },
+    "/users/{userId}/incomingCalls/{signalId}": {
+      "schema": { "$ref": "#/entities/CallSignal" },
+      "description": "Single per-user WebRTC call signaling inbox (replaces per-conversation call listeners for ~95% fewer reads)."
+    },
     "/conversations/{conversationId}": {
       "schema": { "$ref": "#/entities/Conversation" },
       "description": "Conversation metadata and latest message preview."

@@ -1,12 +1,16 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAttachmentCacheRequestKey,
   DEFAULT_PRESENCE_HEARTBEAT_MS,
   filterCallableConversationIds,
   isFirestoreQuotaError,
   readCachedAdminTelemetry,
+  shouldEnableTypingIndicators,
   shouldMarkInitialConversationDelivered,
   shouldRunPresenceUpdate,
+  shouldSubscribeLiveMembers,
+  shouldWriteSharedMemberReceipt,
   TtlDocCache,
   writeCachedAdminTelemetry,
   type StorageLike,
@@ -305,3 +309,28 @@ describe('AdminTelemetryCache', () => {
     );
   });
 });
+
+describe('Group vs Direct Extreme Read Guards', () => {
+  it('restricts shared member receipts, live member listeners, and typing indicators to direct chats only', () => {
+    assert.equal(shouldWriteSharedMemberReceipt('direct'), true);
+    assert.equal(shouldWriteSharedMemberReceipt('group'), false);
+    assert.equal(shouldWriteSharedMemberReceipt(null), false);
+
+    assert.equal(shouldEnableTypingIndicators('direct'), true);
+    assert.equal(shouldEnableTypingIndicators('group'), false);
+
+    assert.equal(shouldSubscribeLiveMembers('direct'), true);
+    assert.equal(shouldSubscribeLiveMembers('group'), false);
+  });
+
+  it('builds valid Cache Storage URLs for Firestore attachment URIs and ignores non-Firestore URLs', () => {
+    assert.equal(
+      buildAttachmentCacheRequestKey('kestrel-att://conv_123/att_456'),
+      'https://kestrel-attachment.local/v1/conv_123/att_456'
+    );
+    assert.equal(buildAttachmentCacheRequestKey('data:image/png;base64,abc'), null);
+    assert.equal(buildAttachmentCacheRequestKey('https://example.com/a.png'), null);
+    assert.equal(buildAttachmentCacheRequestKey('kestrel-att://onlyconv'), null);
+  });
+});
+
