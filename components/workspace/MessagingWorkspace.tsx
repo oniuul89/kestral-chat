@@ -818,7 +818,25 @@ export function MessagingWorkspace({
     return subscribeActivePeerProfile(
       activeDirectPeerId,
       (livePeer) => {
-        if (!livePeer) return;
+        if (!livePeer) {
+          // Peer account was deleted — immediately drop their DM from sidebar and close it if open
+          const removedIds = conversationsRef.current
+            .filter((c) => c.type === 'direct' && c.peerUser?.id === activeDirectPeerId)
+            .map((c) => c.id);
+          setConversations((prev) =>
+            prev.filter((c) => !(c.type === 'direct' && c.peerUser?.id === activeDirectPeerId))
+          );
+          if (removedIds.length > 0) {
+            const removedSet = new Set(removedIds);
+            setMessagesByConv((prev) => {
+              const copy = { ...prev };
+              for (const cid of removedSet) delete copy[cid];
+              return copy;
+            });
+            setActiveInboxConvId((curr) => (curr && removedSet.has(curr) ? null : curr));
+          }
+          return;
+        }
         setConversations((prev) =>
           prev.map((c) => {
             if (c.type !== 'direct' || c.peerUser?.id !== activeDirectPeerId) return c;

@@ -101,7 +101,7 @@ export function formatFirebaseAuthError(
     case 'auth/operation-not-allowed':
       return 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method → Email/Password). Enable it there or Continue with Google.';
     case 'auth/email-already-in-use':
-      return 'An account with this email already exists. Switch to Sign in to continue.';
+      return 'This email is already registered (or belonged to a removed account). Sign in with an active account or create a new account using a different email address.';
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
     case 'auth/user-not-found':

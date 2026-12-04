@@ -29,8 +29,17 @@ import {
 import {
   bootstrapUserProfile,
   clearReadOptimizationCaches,
+  subscribeAccountDeletionStatus,
   updatePresence,
 } from '@/lib/firebase/messaging';
+import {
+  clearAccountDeletedNotice as clearStoredAccountDeletedNotice,
+  DEFAULT_ACCOUNT_DELETED_MESSAGE,
+  isAccountDeletedError,
+  readAccountDeletedNotice,
+  shouldEnforceDeletionWatch,
+  writeAccountDeletedNotice,
+} from '@/lib/firebase/account-deletion';
 import {
   DEFAULT_PRESENCE_HEARTBEAT_MS,
   shouldRunPresenceUpdate,
@@ -76,6 +85,8 @@ interface FirebaseContextValue {
   redirectAuthPending: boolean;
   signingOut: boolean;
   bootstrapError: string | null;
+  accountDeletedNotice: string | null;
+  clearAccountDeletedNotice: () => void;
   signInWithGoogle: (options?: { preferRedirect?: boolean }) => Promise<UserProfile | null>;
   signInWithEmail: (email: string, password: string) => Promise<EmailSignInResult>;
   signUpWithEmail: (payload: {
@@ -113,9 +124,61 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
   });
   const [signingOut, setSigningOut] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [accountDeletedNotice, setAccountDeletedNotice] = useState<string | null>(null);
   const activeUidRef = useRef<string | null>(null);
   const loadedUidRef = useRef<string | null>(null);
   const loadedProfileRef = useRef<UserProfile | null>(null);
+  const handlingDeletedUidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const stored = readAccountDeletedNotice(window.sessionStorage);
+    if (stored) {
+      queueMicrotask(() => {
+        setAccountDeletedNotice(stored);
+      });
+    }
+  }, []);
+
+  const clearAccountDeletedNotice = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      clearStoredAccountDeletedNotice(window.sessionStorage);
+    }
+    setAccountDeletedNotice(null);
+  }, []);
+
+  const forceSignOutDeletedAccount = useCallback(async (uid: string) => {
+    if (handlingDeletedUidRef.current === uid) return;
+    handlingDeletedUidRef.current = uid;
+    activeUidRef.current = null;
+    loadedUidRef.current = null;
+    loadedProfileRef.current = null;
+
+    const storedNotice =
+      typeof window !== 'undefined'
+        ? writeAccountDeletedNotice(window.sessionStorage, DEFAULT_ACCOUNT_DELETED_MESSAGE)
+        : DEFAULT_ACCOUNT_DELETED_MESSAGE;
+
+    // Immediately unmount workspace & clear cached user state before revoking auth session
+    clearReadOptimizationCaches();
+    setProfile(null);
+    setSettings(null);
+    setFirebaseUser(null);
+    setBootstrapError(null);
+    setAccountDeletedNotice(storedNotice);
+    setBootstrapping(false);
+    setAuthReady(true);
+
+    try {
+      await firebaseSignOut(auth);
+    } catch {
+      // Auth session already cleared locally
+    } finally {
+      if (handlingDeletedUidRef.current === uid) {
+        handlingDeletedUidRef.current = null;
+      }
+    }
+  }, []);
 
   useEffect(() => {
     void testConnection();
@@ -157,9 +220,14 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
           loadedProfileRef.current = res.user;
           setProfile(res.user);
           setSettings(res.settings);
+          clearAccountDeletedNotice();
         }
         return res.user;
       } catch (err) {
+        if (isAccountDeletedError(err)) {
+          await forceSignOutDeletedAccount(nextUser.uid);
+          return null;
+        }
         if (activeUidRef.current === nextUser.uid) {
           loadedUidRef.current = null;
           loadedProfileRef.current = null;
@@ -173,7 +241,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    []
+    [clearAccountDeletedNotice, forceSignOutDeletedAccount]
   );
 
   useEffect(() => {
@@ -268,6 +336,22 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       unsub();
     };
   }, [syncProfileForUser]);
+
+  // Real-time forced logout if an administrator deletes this account while active
+  useEffect(() => {
+    const uid = firebaseUser?.uid ?? null;
+    const isAdminUser = isPlatformAdminUser(firebaseUser);
+    if (!shouldEnforceDeletionWatch({ uid, isAdmin: isAdminUser }) || !uid) {
+      return;
+    }
+
+    const unsub = subscribeAccountDeletionStatus(uid, () => {
+      void forceSignOutDeletedAccount(uid);
+    });
+    return () => {
+      unsub();
+    };
+  }, [firebaseUser, forceSignOutDeletedAccount]);
 
   // Online presence heartbeat & visibility tracking (verified accounts only)
   // Throttled to 5-minute heartbeats + 15s tab-switch debounce to avoid read/write amplification.
@@ -418,6 +502,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       password: string;
     }): Promise<EmailSignUpResult> => {
       setBootstrapError(null);
+      clearAccountDeletedNotice();
       const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
       const trimmedName = displayName.trim();
       if (trimmedName) {
@@ -431,7 +516,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       setAuthReady(true);
       return { user: cred.user, verificationSent: true };
     },
-    []
+    [clearAccountDeletedNotice]
   );
 
   const resendVerificationEmail = useCallback(async (): Promise<void> => {
@@ -531,6 +616,8 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         redirectAuthPending,
         signingOut,
         bootstrapError,
+        accountDeletedNotice,
+        clearAccountDeletedNotice,
         signInWithGoogle,
         signInWithEmail,
         signUpWithEmail,

@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -15,6 +16,16 @@ import {
 } from 'firebase/firestore';
 import { auth, db } from './client';
 import { handleFirestoreError, OperationType } from './errors';
+import { buildDeletedUserRecordPayload } from './account-deletion';
+import { clearReadOptimizationCaches } from './messaging';
+import {
+  doesDirectConversationInvolveUser,
+  extractDirectParticipantUids,
+  isDirectConversationOrphaned,
+  selectNextGroupLastMessage,
+  type OrphanPurgeSummary,
+  type RemainingGroupMessageSummary,
+} from '@/lib/admin/user-purge';
 import {
   estimateUtf8Bytes,
   toUtcDayKey,
@@ -489,30 +500,421 @@ export async function adminUpdateUserModeration(
   }
 }
 
+async function deleteAttachmentWithChunks(
+  conversationId: string,
+  attachmentId: string
+): Promise<void> {
+  try {
+    const chunksSnap = await getDocs(
+      collection(db, 'conversations', conversationId, 'attachments', attachmentId, 'chunks')
+    );
+    await runInBatches(chunksSnap.docs, 8, async (chunkDoc) => {
+      await deleteDoc(chunkDoc.ref);
+    });
+  } catch {
+    // Ignore missing chunks
+  }
+  await deleteDoc(doc(db, 'conversations', conversationId, 'attachments', attachmentId));
+}
+
+async function purgeEntireConversation(
+  conversationId: string,
+  extraParticipantUids: string[] = []
+): Promise<{ deletedMessages: number; deletedAttachments: number }> {
+  let deletedMessages = 0;
+  let deletedAttachments = 0;
+
+  const participantUids = new Set<string>(extraParticipantUids.filter(Boolean));
+
+  // 1. Remove each member document and collect all participant UIDs
+  try {
+    const membersSnap = await getDocs(collection(db, 'conversations', conversationId, 'members'));
+    await runInBatches(membersSnap.docs, 6, async (memberDoc) => {
+      participantUids.add(memberDoc.id);
+      await deleteDoc(memberDoc.ref);
+    });
+  } catch {
+    // Continue safely
+  }
+
+  // 2. Remove every participant's sidebar conversation index entry
+  await runInBatches(Array.from(participantUids), 6, async (uid) => {
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'conversations', conversationId));
+    } catch {
+      // Index doc may already be absent
+    }
+  });
+
+  // 3. Delete attachments and their binary chunks
+  try {
+    const attachmentsSnap = await getDocs(
+      collection(db, 'conversations', conversationId, 'attachments')
+    );
+    await runInBatches(attachmentsSnap.docs, 4, async (attDoc) => {
+      await deleteAttachmentWithChunks(conversationId, attDoc.id);
+      deletedAttachments += 1;
+    });
+  } catch {
+    // Continue safely
+  }
+
+  // 4. Delete messages, reactions, typing indicators, nicknames, and call signals
+  const subcollections = ['messages', 'reactions', 'typing', 'nicknames', 'calls'] as const;
+  for (const sub of subcollections) {
+    try {
+      const snap = await getDocs(collection(db, 'conversations', conversationId, sub));
+      await runInBatches(snap.docs, 10, async (d) => {
+        await deleteDoc(d.ref);
+        if (sub === 'messages') deletedMessages += 1;
+      });
+    } catch {
+      // Continue safely
+    }
+  }
+
+  // 5. Delete the conversation document itself
+  await deleteDoc(doc(db, 'conversations', conversationId));
+
+  return { deletedMessages, deletedAttachments };
+}
+
+async function purgeUserTracesFromGroupConversation(params: {
+  conversationId: string;
+  convData: Record<string, unknown>;
+  shouldDeleteUid: (uid: string) => boolean;
+}): Promise<{
+  deletedMessages: number;
+  deletedAttachments: number;
+  updatedGroup: boolean;
+}> {
+  const { conversationId, convData, shouldDeleteUid } = params;
+  let deletedMessages = 0;
+  let deletedAttachments = 0;
+  let updatedGroup = false;
+
+  // 1. Remove matching member docs, group nickname claims, and user index entries
+  try {
+    const membersSnap = await getDocs(collection(db, 'conversations', conversationId, 'members'));
+    const targetMembers = membersSnap.docs.filter((d) => shouldDeleteUid(d.id));
+    await runInBatches(targetMembers, 6, async (memberDoc) => {
+      const memberData = memberDoc.data() as Record<string, unknown>;
+      const nicknameKey =
+        typeof memberData.groupNicknameKey === 'string'
+          ? memberData.groupNicknameKey.trim()
+          : '';
+      if (nicknameKey) {
+        try {
+          await deleteDoc(doc(db, 'conversations', conversationId, 'nicknames', nicknameKey));
+        } catch {
+          // Ignore missing nickname claim
+        }
+      }
+      try {
+        await deleteDoc(memberDoc.ref);
+      } catch {
+        // Ignore
+      }
+      try {
+        await deleteDoc(doc(db, 'users', memberDoc.id, 'conversations', conversationId));
+      } catch {
+        // Ignore
+      }
+    });
+  } catch {
+    // Continue safely
+  }
+
+  // Also scrub any orphaned nickname claims whose userId matches
+  try {
+    const nicknamesSnap = await getDocs(collection(db, 'conversations', conversationId, 'nicknames'));
+    const targetNicknames = nicknamesSnap.docs.filter((d) => {
+      const ownerUid = String((d.data() as Record<string, unknown>).userId || '');
+      return Boolean(ownerUid) && shouldDeleteUid(ownerUid);
+    });
+    await runInBatches(targetNicknames, 8, async (d) => {
+      await deleteDoc(d.ref);
+    });
+  } catch {
+    // Continue safely
+  }
+
+  // 2. Delete all messages authored by removed user(s) and scrub reply quotes referencing them
+  const deletedMessageIds = new Set<string>();
+  const remainingMessages: RemainingGroupMessageSummary[] = [];
+
+  try {
+    const messagesSnap = await getDocs(collection(db, 'conversations', conversationId, 'messages'));
+    const toDelete: typeof messagesSnap.docs = [];
+    const toScrubReply: typeof messagesSnap.docs = [];
+
+    for (const msgDoc of messagesSnap.docs) {
+      const d = msgDoc.data() as Record<string, unknown>;
+      const senderId = String(d.senderId || '');
+      if (senderId && shouldDeleteUid(senderId)) {
+        toDelete.push(msgDoc);
+        deletedMessageIds.add(msgDoc.id);
+      } else {
+        const replyPreview = d.replyToPreview as Record<string, unknown> | undefined;
+        const replySenderId = replyPreview ? String(replyPreview.senderId || '') : '';
+        const replyToId = String(d.replyToId || '');
+        if (
+          (replySenderId && shouldDeleteUid(replySenderId)) ||
+          (replyToId && deletedMessageIds.has(replyToId))
+        ) {
+          toScrubReply.push(msgDoc);
+        }
+
+        if (!d.deletedAt) {
+          const createdAtMs = Date.parse(toIso(d.createdAt));
+          remainingMessages.push({
+            id: msgDoc.id,
+            senderId,
+            senderName: String(d.senderName || 'User'),
+            body: String(d.body || ''),
+            messageType: ((d.messageType as MessageType) || 'text'),
+            createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : 0,
+            createdAtRaw: d.createdAt ?? null,
+          });
+        }
+      }
+    }
+
+    // Second pass in case a reply appeared before its deleted parent in snapshot order
+    if (deletedMessageIds.size > 0) {
+      const alreadyQueued = new Set(toScrubReply.map((d) => d.id));
+      for (const msgDoc of messagesSnap.docs) {
+        if (deletedMessageIds.has(msgDoc.id) || alreadyQueued.has(msgDoc.id)) continue;
+        const d = msgDoc.data() as Record<string, unknown>;
+        const replyToId = String(d.replyToId || '');
+        if (replyToId && deletedMessageIds.has(replyToId)) {
+          toScrubReply.push(msgDoc);
+        }
+      }
+    }
+
+    await runInBatches(toDelete, 10, async (msgDoc) => {
+      await deleteDoc(msgDoc.ref);
+      deletedMessages += 1;
+    });
+
+    await runInBatches(toScrubReply, 8, async (msgDoc) => {
+      try {
+        await updateDoc(msgDoc.ref, {
+          replyToId: '',
+          replyToPreview: deleteField(),
+        });
+      } catch {
+        // Non-fatal if message already removed
+      }
+    });
+  } catch {
+    // Continue safely
+  }
+
+  // 3. Delete all attachments (and chunks) uploaded by removed user(s)
+  try {
+    const attachmentsSnap = await getDocs(
+      collection(db, 'conversations', conversationId, 'attachments')
+    );
+    const targetAtts = attachmentsSnap.docs.filter((d) => {
+      const uploaderId = String((d.data() as Record<string, unknown>).uploaderId || '');
+      return Boolean(uploaderId) && shouldDeleteUid(uploaderId);
+    });
+    await runInBatches(targetAtts, 4, async (attDoc) => {
+      await deleteAttachmentWithChunks(conversationId, attDoc.id);
+      deletedAttachments += 1;
+    });
+  } catch {
+    // Continue safely
+  }
+
+  // 4. Delete all reactions, typing indicators, and call signals from removed user(s)
+  try {
+    const reactionsSnap = await getDocs(collection(db, 'conversations', conversationId, 'reactions'));
+    const targetReactions = reactionsSnap.docs.filter((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const uid = String(data.userId || '');
+      const msgId = String(data.messageId || '');
+      return (uid && shouldDeleteUid(uid)) || (msgId && deletedMessageIds.has(msgId));
+    });
+    await runInBatches(targetReactions, 10, async (d) => {
+      await deleteDoc(d.ref);
+    });
+  } catch {
+    // Continue safely
+  }
+
+  try {
+    const typingSnap = await getDocs(collection(db, 'conversations', conversationId, 'typing'));
+    const targetTyping = typingSnap.docs.filter((d) => shouldDeleteUid(d.id));
+    await runInBatches(targetTyping, 10, async (d) => {
+      await deleteDoc(d.ref);
+    });
+  } catch {
+    // Continue safely
+  }
+
+  try {
+    const callsSnap = await getDocs(collection(db, 'conversations', conversationId, 'calls'));
+    const targetCalls = callsSnap.docs.filter((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const fromUid = String(data.fromUserId || '');
+      const targetUid = String(data.targetUserId || '');
+      return (fromUid && shouldDeleteUid(fromUid)) || (targetUid && shouldDeleteUid(targetUid));
+    });
+    await runInBatches(targetCalls, 10, async (d) => {
+      await deleteDoc(d.ref);
+    });
+  } catch {
+    // Continue safely
+  }
+
+  // 5. Recompute or clear the group's sidebar lastMessage preview if it referenced a deleted user
+  const lastSenderId = String(convData.lastMessageSenderId || '');
+  const lastMessageId = String(convData.lastMessageId || '');
+  if (
+    (lastSenderId && shouldDeleteUid(lastSenderId)) ||
+    (lastMessageId && deletedMessageIds.has(lastMessageId))
+  ) {
+    const nextPreview = selectNextGroupLastMessage(remainingMessages);
+    const updatePayload: Record<string, unknown> = {
+      lastMessageId: nextPreview.lastMessageId,
+      lastMessagePreview: nextPreview.lastMessagePreview,
+      lastMessageSenderId: nextPreview.lastMessageSenderId,
+      lastMessageSenderName: nextPreview.lastMessageSenderName,
+      lastMessageType: nextPreview.lastMessageType,
+      updatedAt: serverTimestamp(),
+    };
+    if (nextPreview.lastMessageAt) {
+      updatePayload.lastMessageAt = nextPreview.lastMessageAt;
+    }
+    try {
+      await updateDoc(doc(db, 'conversations', conversationId), updatePayload);
+      updatedGroup = true;
+    } catch {
+      // Non-fatal if group was concurrently deleted
+    }
+  }
+
+  return { deletedMessages, deletedAttachments, updatedGroup };
+}
+
 export async function adminRemoveUser(
   targetUid: string,
   actingAdminUid: string
 ): Promise<void> {
-  if (!targetUid || targetUid === actingAdminUid) {
-    throw new Error('Cannot remove the active administrator account.');
-  }
+  const tombstone = buildDeletedUserRecordPayload({
+    targetUid,
+    actingAdminUid,
+    reason: 'Account deleted by administrator',
+  });
 
   const path = `users/${targetUid}`;
   try {
-    // 1. Clean up per-user conversation index & remove them from each conversation's members list
-    const userConvsSnap = await getDocs(collection(db, 'users', targetUid, 'conversations'));
-    await runInBatches(userConvsSnap.docs, 6, async (convIndexDoc) => {
-      const cid = convIndexDoc.id;
-      try {
-        await deleteDoc(doc(db, 'conversations', cid, 'members', targetUid));
-      } catch {
-        // Member record might already be gone
+    // 1. Write permanent deletion tombstone FIRST so any active session on the user's
+    //    device is force-logged out immediately and rules block profile resurrection.
+    const deletedRef = doc(db, 'deletedUsers', targetUid);
+    const existingTombstone = await getDoc(deletedRef);
+    if (!existingTombstone.exists()) {
+      await setDoc(deletedRef, {
+        ...tombstone,
+        deletedAt: serverTimestamp(),
+      });
+    }
+
+    // Give active client listeners a brief moment to detach cleanly before purging conversations
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+
+    // 2. Scan ALL conversations across the platform to completely erase:
+    //    - Every Direct Message conversation involving targetUid (from BOTH users!)
+    //    - Every Group message, attachment, reaction, nickname, reply quote & preview by targetUid
+    const allConvsSnap = await getDocs(collection(db, 'conversations'));
+    const deletedConvIds = new Set<string>();
+
+    await runInBatches(allConvsSnap.docs, 4, async (convDoc) => {
+      const cid = convDoc.id;
+      const convData = convDoc.data() as Record<string, unknown>;
+      const type = convData.type === 'group' ? 'group' : 'direct';
+
+      if (type === 'direct') {
+        const participants = extractDirectParticipantUids({
+          conversationId: cid,
+          directPairKey: typeof convData.directPairKey === 'string' ? convData.directPairKey : '',
+          createdBy: typeof convData.createdBy === 'string' ? convData.createdBy : '',
+        });
+        let involvesTarget = doesDirectConversationInvolveUser(
+          {
+            conversationId: cid,
+            directPairKey: typeof convData.directPairKey === 'string' ? convData.directPairKey : '',
+            memberUids: participants,
+            createdBy: typeof convData.createdBy === 'string' ? convData.createdBy : '',
+          },
+          targetUid
+        );
+        if (!involvesTarget) {
+          try {
+            const memberSnap = await getDoc(doc(db, 'conversations', cid, 'members', targetUid));
+            involvesTarget = memberSnap.exists();
+          } catch {
+            involvesTarget = false;
+          }
+        }
+        if (involvesTarget) {
+          await purgeEntireConversation(cid, [...participants, targetUid]);
+          deletedConvIds.add(cid);
+        }
+      } else {
+        await purgeUserTracesFromGroupConversation({
+          conversationId: cid,
+          convData,
+          shouldDeleteUid: (uid) => uid === targetUid,
+        });
       }
-      await deleteDoc(convIndexDoc.ref);
     });
 
-    // 2. Delete private settings, contacts, and blocks subcollections
-    const subcollections = ['private', 'contacts', 'blocks'] as const;
+    // 3. Remove targetUid from EVERY other user's contacts, blocks, conversation indexes, and incoming calls
+    const allUsersSnap = await getDocs(collection(db, 'users'));
+    const otherUserIds = allUsersSnap.docs.map((d) => d.id).filter((uid) => uid !== targetUid);
+
+    await runInBatches(otherUserIds, 6, async (otherUid) => {
+      try {
+        await deleteDoc(doc(db, 'users', otherUid, 'contacts', targetUid));
+      } catch {
+        // Ignore if not present
+      }
+      try {
+        await deleteDoc(doc(db, 'users', otherUid, 'blocks', targetUid));
+      } catch {
+        // Ignore if not present
+      }
+      try {
+        const otherConvsSnap = await getDocs(collection(db, 'users', otherUid, 'conversations'));
+        await runInBatches(otherConvsSnap.docs, 8, async (idxDoc) => {
+          const idxData = idxDoc.data() as Record<string, unknown>;
+          const peerUid = String(idxData.peerUserId || '');
+          if (deletedConvIds.has(idxDoc.id) || (idxData.type === 'direct' && peerUid === targetUid)) {
+            await deleteDoc(idxDoc.ref);
+          }
+        });
+      } catch {
+        // Ignore
+      }
+      try {
+        const callsSnap = await getDocs(collection(db, 'users', otherUid, 'incomingCalls'));
+        const fromTarget = callsSnap.docs.filter(
+          (d) => String((d.data() as Record<string, unknown>).fromUserId || '') === targetUid
+        );
+        await runInBatches(fromTarget, 8, async (d) => {
+          await deleteDoc(d.ref);
+        });
+      } catch {
+        // Ignore
+      }
+    });
+
+    // 4. Delete all remaining subcollections belonging to targetUid
+    const subcollections = ['conversations', 'private', 'contacts', 'blocks', 'incomingCalls'] as const;
     for (const sub of subcollections) {
       const subSnap = await getDocs(collection(db, 'users', targetUid, sub));
       await runInBatches(subSnap.docs, 8, async (d) => {
@@ -520,60 +922,164 @@ export async function adminRemoveUser(
       });
     }
 
-    // 3. Delete any legacy /admins entry for this UID
+    // 5. Delete any legacy /admins entry for this UID
     try {
       await deleteDoc(doc(db, 'admins', targetUid));
     } catch {
       // Ignore if none exists
     }
 
-    // 4. Delete the public user profile document
+    // 6. Delete the public user profile document
     await deleteDoc(doc(db, 'users', targetUid));
+
+    clearReadOptimizationCaches();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Purges ALL orphaned DMs, group messages, attachments, reactions, contacts, blocks,
+ * and sidebar entries left behind by accounts that were previously deleted.
+ */
+export async function adminPurgeOrphanedUserData(): Promise<OrphanPurgeSummary> {
+  let deletedDirectChats = 0;
+  let deletedMessages = 0;
+  let deletedAttachments = 0;
+  let deletedContacts = 0;
+  let deletedOrphanIndexes = 0;
+  let updatedGroups = 0;
+
+  try {
+    const [allUsersSnap, allConvsSnap] = await Promise.all([
+      getDocs(collection(db, 'users')),
+      getDocs(collection(db, 'conversations')),
+    ]);
+
+    const activeUids = new Set<string>(allUsersSnap.docs.map((d) => d.id));
+    const isDeletedUid = (uid: string) => Boolean(uid) && !activeUids.has(uid);
+    const deletedConvIds = new Set<string>();
+
+    // 1. Clean orphaned Direct Chats & orphaned Group messages/members/previews
+    await runInBatches(allConvsSnap.docs, 4, async (convDoc) => {
+      const cid = convDoc.id;
+      const convData = convDoc.data() as Record<string, unknown>;
+      const type = convData.type === 'group' ? 'group' : 'direct';
+
+      if (type === 'direct') {
+        let memberUids: string[] = [];
+        try {
+          const membersSnap = await getDocs(collection(db, 'conversations', cid, 'members'));
+          memberUids = membersSnap.docs.map((d) => d.id);
+        } catch {
+          memberUids = [];
+        }
+
+        const participantInput = {
+          conversationId: cid,
+          directPairKey: typeof convData.directPairKey === 'string' ? convData.directPairKey : '',
+          memberUids,
+          createdBy: typeof convData.createdBy === 'string' ? convData.createdBy : '',
+        };
+
+        if (isDirectConversationOrphaned(participantInput, activeUids)) {
+          const participants = extractDirectParticipantUids(participantInput);
+          const res = await purgeEntireConversation(cid, participants);
+          deletedDirectChats += 1;
+          deletedMessages += res.deletedMessages;
+          deletedAttachments += res.deletedAttachments;
+          deletedConvIds.add(cid);
+        }
+      } else {
+        const res = await purgeUserTracesFromGroupConversation({
+          conversationId: cid,
+          convData,
+          shouldDeleteUid: isDeletedUid,
+        });
+        deletedMessages += res.deletedMessages;
+        deletedAttachments += res.deletedAttachments;
+        if (res.updatedGroup) updatedGroups += 1;
+      }
+    });
+
+    // 2. Clean stale contacts, blocks, sidebar conversation indexes, and call signals for all active users
+    const existingConvIds = new Set<string>(
+      allConvsSnap.docs.map((d) => d.id).filter((id) => !deletedConvIds.has(id))
+    );
+
+    await runInBatches(Array.from(activeUids), 6, async (uid) => {
+      try {
+        const contactsSnap = await getDocs(collection(db, 'users', uid, 'contacts'));
+        const staleContacts = contactsSnap.docs.filter((d) => isDeletedUid(d.id));
+        await runInBatches(staleContacts, 8, async (d) => {
+          await deleteDoc(d.ref);
+          deletedContacts += 1;
+        });
+      } catch {
+        // Continue safely
+      }
+
+      try {
+        const blocksSnap = await getDocs(collection(db, 'users', uid, 'blocks'));
+        const staleBlocks = blocksSnap.docs.filter((d) => isDeletedUid(d.id));
+        await runInBatches(staleBlocks, 8, async (d) => {
+          await deleteDoc(d.ref);
+        });
+      } catch {
+        // Continue safely
+      }
+
+      try {
+        const convIndexSnap = await getDocs(collection(db, 'users', uid, 'conversations'));
+        const staleIndexes = convIndexSnap.docs.filter((d) => {
+          const data = d.data() as Record<string, unknown>;
+          const peerUid = String(data.peerUserId || '');
+          return (
+            !existingConvIds.has(d.id) ||
+            (data.type === 'direct' && Boolean(peerUid) && isDeletedUid(peerUid))
+          );
+        });
+        await runInBatches(staleIndexes, 8, async (d) => {
+          await deleteDoc(d.ref);
+          deletedOrphanIndexes += 1;
+        });
+      } catch {
+        // Continue safely
+      }
+
+      try {
+        const callsSnap = await getDocs(collection(db, 'users', uid, 'incomingCalls'));
+        const staleCalls = callsSnap.docs.filter((d) => {
+          const fromUid = String((d.data() as Record<string, unknown>).fromUserId || '');
+          return isDeletedUid(fromUid);
+        });
+        await runInBatches(staleCalls, 8, async (d) => {
+          await deleteDoc(d.ref);
+        });
+      } catch {
+        // Continue safely
+      }
+    });
+
+    clearReadOptimizationCaches();
+
+    return {
+      deletedDirectChats,
+      deletedMessages,
+      deletedAttachments,
+      deletedContacts,
+      deletedOrphanIndexes,
+      updatedGroups,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'conversations');
   }
 }
 
 export async function adminDeleteGroup(conversationId: string): Promise<void> {
   const path = `conversations/${conversationId}`;
   try {
-    // 1. Remove each member's conversation index entry and member document
-    const membersSnap = await getDocs(collection(db, 'conversations', conversationId, 'members'));
-    await runInBatches(membersSnap.docs, 6, async (memberDoc) => {
-      const uid = memberDoc.id;
-      try {
-        await deleteDoc(doc(db, 'users', uid, 'conversations', conversationId));
-      } catch {
-        // Ignore if index doc is already missing
-      }
-      await deleteDoc(memberDoc.ref);
-    });
-
-    // 2. Delete attachments and their binary chunks
-    const attachmentsSnap = await getDocs(
-      collection(db, 'conversations', conversationId, 'attachments')
-    );
-    await runInBatches(attachmentsSnap.docs, 4, async (attDoc) => {
-      const chunksSnap = await getDocs(
-        collection(db, 'conversations', conversationId, 'attachments', attDoc.id, 'chunks')
-      );
-      await runInBatches(chunksSnap.docs, 8, async (chunkDoc) => {
-        await deleteDoc(chunkDoc.ref);
-      });
-      await deleteDoc(attDoc.ref);
-    });
-
-    // 3. Delete messages, reactions, typing indicators, and call signals
-    const subcollections = ['messages', 'reactions', 'typing', 'calls'] as const;
-    for (const sub of subcollections) {
-      const snap = await getDocs(collection(db, 'conversations', conversationId, sub));
-      await runInBatches(snap.docs, 10, async (d) => {
-        await deleteDoc(d.ref);
-      });
-    }
-
-    // 4. Delete the conversation document itself
-    await deleteDoc(doc(db, 'conversations', conversationId));
+    await purgeEntireConversation(conversationId);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

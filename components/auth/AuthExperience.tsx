@@ -14,6 +14,7 @@ import {
   Mail,
   MailCheck,
   RefreshCw,
+  ShieldAlert,
   User,
 } from 'lucide-react';
 import { AuthShell } from '@/components/auth/AuthShell';
@@ -41,6 +42,8 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
     firebaseUser,
     profile,
     bootstrapError,
+    accountDeletedNotice,
+    clearAccountDeletedNotice,
     signInWithGoogle,
     signInWithEmail,
     signUpWithEmail,
@@ -150,6 +153,9 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
   const switchMode = (next: AuthMode) => {
     setError(null);
     setNotice(null);
+    if (next === 'signup') {
+      clearAccountDeletedNotice();
+    }
     setPassword('');
     setConfirmPassword('');
     setMode(next);
@@ -445,6 +451,36 @@ export function AuthExperience({ initialMode = 'signin' }: AuthExperienceProps) 
         </motion.div>
 
         {/* Alerts */}
+        {accountDeletedNotice && (
+          <div
+            role="alert"
+            data-testid="account-deleted-banner"
+            className="rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger)]/10 px-4 py-3.5 text-xs text-[var(--status-danger)] leading-relaxed space-y-2.5"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1">
+                <p className="font-semibold text-[var(--status-danger)]">
+                  Account deleted by administrator
+                </p>
+                <p className="text-[var(--text-secondary)]">{accountDeletedNotice}</p>
+              </div>
+            </div>
+            {effectiveMode !== 'signup' && (
+              <div className="flex items-center gap-2 pl-6">
+                <button
+                  type="button"
+                  data-testid="deleted-create-account-button"
+                  onClick={() => switchMode('signup')}
+                  className="h-8 px-3 rounded-lg bg-[var(--accent-primary)] hover:bg-[var(--accent-primary-hover)] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                >
+                  Create a new account
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {activeError && (
           <div
             role="alert"

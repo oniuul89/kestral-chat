@@ -892,6 +892,33 @@
         }
       },
       "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "DeletedUserRecord": {
+      "title": "DeletedUserRecord",
+      "description": "Permanent admin-issued deletion tombstone that immediately signs out and revokes access for a deleted UID while allowing the person to register a brand new account.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deletedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "deletedBy", "reason", "deletedAt"]
     }
   },
   "firestore": {
@@ -966,6 +993,10 @@
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminEntry" },
       "description": "Authorized platform administrators managed by the bootstrapped owner."
+    },
+    "/deletedUsers/{userId}": {
+      "schema": { "$ref": "#/entities/DeletedUserRecord" },
+      "description": "Admin-managed deletion tombstones enforcing instant logout and blocking deleted accounts from recreating profiles or writing data."
     }
   }
 }

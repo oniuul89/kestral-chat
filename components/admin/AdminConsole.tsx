@@ -702,6 +702,18 @@ export function AdminConsole({
                         delete next[removedUid];
                         return next;
                       });
+                      void runDeepTelemetrySync(
+                        usersRef.current.filter((u) => u.uid !== removedUid),
+                        convsRef.current,
+                        retentionRef.current.keepRecentDays
+                      );
+                    }}
+                    onDataPurged={() => {
+                      void runDeepTelemetrySync(
+                        usersRef.current,
+                        convsRef.current,
+                        retentionRef.current.keepRecentDays
+                      );
                     }}
                   />
                 )}

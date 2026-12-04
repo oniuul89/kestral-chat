@@ -87,7 +87,29 @@ test('firestore.rules secures per-user incomingCalls inbox with owner-only list 
   );
 });
 
-
-
-
+test('firestore.rules secures deletedUsers tombstones and blocks deleted UIDs from recreating profiles', () => {
+  assert.match(rulesSource, /function\s+isNotDeletedUser\(\)/);
+  assert.match(rulesSource, /function\s+isValidDeletedUserRecord\(data,\s*userId\)/);
+  assert.match(rulesSource, /match\s+\/deletedUsers\/\{userId\}/);
+  assert.match(
+    rulesSource,
+    /match\s+\/deletedUsers\/\{userId\}[\s\S]*?allow\s+get:\s*if\s+isSignedIn\(\)\s*&&\s*isValidId\(userId\)\s*&&\s*\(isOwner\(userId\)\s*\|\|\s*isAdmin\(\)\);/
+  );
+  assert.match(
+    rulesSource,
+    /match\s+\/deletedUsers\/\{userId\}[\s\S]*?userId\s*!=\s*request\.auth\.uid/
+  );
+  assert.match(
+    rulesSource,
+    /match\s+\/users\/\{userId\}[\s\S]*?allow\s+create:[\s\S]*?isNotDeletedUser\(\);/
+  );
+  assert.match(
+    rulesSource,
+    /\(isConversationMember\(conversationId\)\s*\|\|\s*isAdmin\(\)\)/
+  );
+  assert.match(
+    rulesSource,
+    /affectedKeys\(\)\.hasOnly\(\['replyToId',\s*'replyToPreview'\]\)/
+  );
+});
 

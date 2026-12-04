@@ -42,6 +42,11 @@ service cloud.firestore {
       return isBootstrappedAdmin();
     }
 
+    function isNotDeletedUser() {
+      return isSignedIn() &&
+        !exists(/databases/$(database)/documents/deletedUsers/$(request.auth.uid));
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -495,6 +500,18 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidDeletedUserRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'deletedBy', 'reason', 'deletedAt']) &&
+        data.keys().hasOnly(['uid', 'deletedBy', 'reason', 'deletedAt']) &&
+        data.uid == userId &&
+        isValidId(data.uid) &&
+        isValidId(data.deletedBy) &&
+        data.reason is string &&
+        data.reason.size() >= 1 &&
+        data.reason.size() <= 200 &&
+        data.deletedAt is timestamp;
+    }
+
     // Connection check document (startup validation)
     match /test/connection {
       allow get: if true;
@@ -513,7 +530,8 @@ service cloud.firestore {
         !('isSuspended' in incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        incoming().lastSeenAt == request.time;
+        incoming().lastSeenAt == request.time &&
+        isNotDeletedUser();
 
       allow update: if isValidId(userId) &&
         isValidUserPublicProfile(incoming(), userId) &&
@@ -527,11 +545,13 @@ service cloud.firestore {
               'username', 'displayName', 'avatarUrl', 'bio', 'onboardingCompleted',
               'discoverableByUsername', 'showOnline', 'showLastSeen', 'isOnline',
               'lastSeenAt', 'updatedAt'
-            ])
+            ]) &&
+            isNotDeletedUser()
           ) ||
           (
             isVerifiedOwner(userId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lastSeenAt', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lastSeenAt', 'updatedAt']) &&
+            isNotDeletedUser()
           ) ||
           (
             isAdmin() &&
@@ -551,7 +571,8 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(docId) &&
           isValidUserPrivateSettings(incoming(), userId) &&
-          incoming().updatedAt == request.time;
+          incoming().updatedAt == request.time &&
+          isNotDeletedUser();
         allow update: if isVerifiedOwner(userId) &&
           isValidId(userId) &&
           isValidId(docId) &&
@@ -561,7 +582,8 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'theme', 'notificationPreferences', 'privacyPreferences', 'updatedAt'
-          ]);
+          ]) &&
+          isNotDeletedUser();
         allow delete: if isAdmin() && isValidId(userId) && isValidId(docId) && userId != request.auth.uid;
       }
 
@@ -574,6 +596,7 @@ service cloud.firestore {
           isValidId(contactUserId) &&
           isValidUserContact(incoming(), userId, contactUserId) &&
           incoming().createdAt == request.time &&
+          isNotDeletedUser() &&
           exists(/databases/$(database)/documents/users/$(contactUserId));
         allow update: if false;
         allow delete: if (isVerifiedOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(contactUserId);
@@ -588,7 +611,8 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(blockedUserId) &&
           isValidUserBlock(incoming(), userId, blockedUserId) &&
-          incoming().createdAt == request.time;
+          incoming().createdAt == request.time &&
+          isNotDeletedUser();
         allow update: if false;
         allow delete: if (isVerifiedOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(blockedUserId);
       }
@@ -607,6 +631,7 @@ service cloud.firestore {
             'clearedBefore', 'updatedAt'
           ]) &&
           incoming().updatedAt == request.time &&
+          isNotDeletedUser() &&
           existsAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(userId)) &&
           (
             userId == request.auth.uid ||
@@ -630,7 +655,8 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'role', 'isMuted', 'isPinned', 'markedUnread',
             'lastReadAt', 'clearedBefore', 'updatedAt'
-          ]);
+          ]) &&
+          isNotDeletedUser();
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(conversationId) &&
           (request.auth.uid == userId || isConversationAdmin(conversationId) || isAdmin());
       }
@@ -650,6 +676,7 @@ service cloud.firestore {
           incoming().targetUserId == userId &&
           incoming().fromUserId != userId &&
           incoming().createdAt == request.time &&
+          isNotDeletedUser() &&
           isConversationMember(incoming().conversationId) &&
           exists(/databases/$(database)/documents/conversations/$(incoming().conversationId)/members/$(userId)) &&
           isNotBlocked(userId);
@@ -679,12 +706,13 @@ service cloud.firestore {
         incoming().createdBy == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
+        isNotDeletedUser() &&
         existsAfter(/databases/$(database)/documents/conversations/$(conversationId)/members/$(request.auth.uid));
 
       allow update: if isVerifiedUser() &&
         isValidId(conversationId) &&
         isValidConversation(incoming(), conversationId) &&
-        isConversationMember(conversationId) &&
+        (isConversationMember(conversationId) || isAdmin()) &&
         incoming().id == existing().id &&
         incoming().type == existing().type &&
         incoming().createdBy == existing().createdBy &&
@@ -865,9 +893,6 @@ service cloud.firestore {
           isValidId(conversationId) &&
           isValidId(messageId) &&
           isValidMessage(incoming(), conversationId, messageId) &&
-          isConversationMember(conversationId) &&
-          existing().senderId == request.auth.uid &&
-          !('deletedAt' in existing()) &&
           incoming().id == existing().id &&
           incoming().conversationId == existing().conversationId &&
           incoming().senderId == existing().senderId &&
@@ -875,15 +900,28 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           (
             (
-              incoming().diff(existing()).affectedKeys().hasOnly(['body', 'editedAt']) &&
-              incoming().editedAt == request.time &&
-              incoming().body.size() >= 1
+              isConversationMember(conversationId) &&
+              existing().senderId == request.auth.uid &&
+              !('deletedAt' in existing()) &&
+              (
+                (
+                  incoming().diff(existing()).affectedKeys().hasOnly(['body', 'editedAt']) &&
+                  incoming().editedAt == request.time &&
+                  incoming().body.size() >= 1
+                ) ||
+                (
+                  incoming().diff(existing()).affectedKeys().hasOnly(['body', 'deletedAt', 'editedAt']) &&
+                  incoming().deletedAt == request.time &&
+                  incoming().editedAt == request.time &&
+                  incoming().body == ''
+                )
+              )
             ) ||
             (
-              incoming().diff(existing()).affectedKeys().hasOnly(['body', 'deletedAt', 'editedAt']) &&
-              incoming().deletedAt == request.time &&
-              incoming().editedAt == request.time &&
-              incoming().body == ''
+              isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['replyToId', 'replyToPreview']) &&
+              incoming().replyToId == '' &&
+              !('replyToPreview' in incoming())
             )
           );
 
@@ -1032,7 +1070,8 @@ service cloud.firestore {
         (!('status' in incoming()) || incoming().status == 'open') &&
         !('reviewedBy' in incoming()) &&
         !('resolutionNote' in incoming()) &&
-        !('updatedAt' in incoming());
+        !('updatedAt' in incoming()) &&
+        isNotDeletedUser();
 
       allow update: if isAdmin() &&
         isValidId(reportId) &&
@@ -1073,6 +1112,20 @@ service cloud.firestore {
       allow create: if false;
       allow update: if false;
       allow delete: if isBootstrappedAdmin() && isValidId(adminId);
+    }
+
+    // Admin-deleted user tombstones (owner can check own deletion for instant forced logout; admin manages)
+    match /deletedUsers/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isAdmin() &&
+        isValidId(userId) &&
+        userId != request.auth.uid &&
+        isValidDeletedUserRecord(incoming(), userId) &&
+        incoming().deletedBy == request.auth.uid &&
+        incoming().deletedAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(userId);
     }
   }
 }

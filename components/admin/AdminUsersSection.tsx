@@ -4,6 +4,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
+  Eraser,
   Eye,
   EyeOff,
   Loader2,
@@ -19,6 +20,7 @@ import {
   type AdminUserRecord,
 } from '@/lib/admin/analytics';
 import {
+  adminPurgeOrphanedUserData,
   adminRemoveUser,
   adminUpdateUserModeration,
 } from '@/lib/firebase/admin';
@@ -29,6 +31,7 @@ interface AdminUsersSectionProps {
   currentAdminUid: string;
   onNotify: (title: string, tone?: 'info' | 'success' | 'error') => void;
   onUserRemoved: (uid: string) => void;
+  onDataPurged?: () => void;
 }
 
 function formatDate(iso: string | null | undefined): string {
@@ -59,12 +62,14 @@ export function AdminUsersSection({
   currentAdminUid,
   onNotify,
   onUserRemoved,
+  onDataPurged,
 }: AdminUsersSectionProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'pending' | 'suspended'>('all');
   const [busyUid, setBusyUid] = useState<string | null>(null);
   const [confirmRemoveUser, setConfirmRemoveUser] = useState<AdminUserRecord | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [purgingOrphans, setPurgingOrphans] = useState(false);
 
   const filteredUsers = useMemo(
     () => filterAdminUsers(users, searchQuery, statusFilter),
@@ -113,7 +118,10 @@ export function AdminUsersSection({
     try {
       await adminRemoveUser(confirmRemoveUser.uid, currentAdminUid);
       onUserRemoved(confirmRemoveUser.uid);
-      onNotify(`Removed @${confirmRemoveUser.username} from Kestrel`, 'success');
+      onNotify(
+        `Deleted @${confirmRemoveUser.username} and erased all their chats, messages, and contacts`,
+        'success'
+      );
       setConfirmRemoveUser(null);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not remove user account', 'error');
@@ -122,10 +130,68 @@ export function AdminUsersSection({
     }
   };
 
+  const handlePurgeOrphanedData = async () => {
+    if (purgingOrphans) return;
+    setPurgingOrphans(true);
+    try {
+      const summary = await adminPurgeOrphanedUserData();
+      const totalRemoved =
+        summary.deletedDirectChats +
+        summary.deletedMessages +
+        summary.deletedAttachments +
+        summary.deletedContacts +
+        summary.deletedOrphanIndexes +
+        summary.updatedGroups;
+
+      if (totalRemoved === 0) {
+        onNotify('Already clean — no leftover deleted-user chats or messages found.', 'info');
+      } else {
+        const parts: string[] = [];
+        if (summary.deletedDirectChats > 0) {
+          parts.push(
+            `${summary.deletedDirectChats} direct chat${summary.deletedDirectChats === 1 ? '' : 's'}`
+          );
+        }
+        if (summary.deletedMessages > 0) {
+          parts.push(
+            `${summary.deletedMessages} message${summary.deletedMessages === 1 ? '' : 's'}`
+          );
+        }
+        if (summary.deletedContacts > 0) {
+          parts.push(
+            `${summary.deletedContacts} contact${summary.deletedContacts === 1 ? '' : 's'}`
+          );
+        }
+        if (summary.deletedOrphanIndexes > 0) {
+          parts.push(
+            `${summary.deletedOrphanIndexes} sidebar entr${summary.deletedOrphanIndexes === 1 ? 'y' : 'ies'}`
+          );
+        }
+        if (summary.updatedGroups > 0) {
+          parts.push(
+            `${summary.updatedGroups} group${summary.updatedGroups === 1 ? '' : 's'} cleaned`
+          );
+        }
+        if (parts.length === 0) {
+          parts.push(`${totalRemoved} leftover record${totalRemoved === 1 ? '' : 's'}`);
+        }
+        onNotify(`Cleaned deleted-user data: removed ${parts.join(', ')}.`, 'success');
+      }
+      onDataPurged?.();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Could not clean leftover deleted-user data',
+        'error'
+      );
+    } finally {
+      setPurgingOrphans(false);
+    }
+  };
+
   return (
     <div className="space-y-4" data-testid="admin-users-section">
-      {/* Toolbar: Search + Segmented Filter */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+      {/* Toolbar: Search + Segmented Filter + Orphan Cleanup */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="relative flex-1 max-w-md">
           <Search
             className="w-4 h-4 text-[var(--text-muted)] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -140,28 +206,46 @@ export function AdminUsersSection({
           />
         </div>
 
-        <div className="flex items-center gap-1 p-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] overflow-x-auto">
-          {(
-            [
-              { id: 'all', label: `All (${users.length})` },
-              { id: 'online', label: `Online (${metrics.onlineUsers})` },
-              { id: 'pending', label: `Pending (${metrics.pendingOnboardingUsers})` },
-              { id: 'suspended', label: `Suspended (${metrics.suspendedUsers})` },
-            ] as const
-          ).map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              onClick={() => setStatusFilter(opt.id)}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
-                statusFilter === opt.id
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
-                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 p-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] overflow-x-auto">
+            {(
+              [
+                { id: 'all', label: `All (${users.length})` },
+                { id: 'online', label: `Online (${metrics.onlineUsers})` },
+                { id: 'pending', label: `Pending (${metrics.pendingOnboardingUsers})` },
+                { id: 'suspended', label: `Suspended (${metrics.suspendedUsers})` },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setStatusFilter(opt.id)}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
+                  statusFilter === opt.id
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            data-testid="purge-orphaned-data-button"
+            disabled={purgingOrphans}
+            onClick={() => void handlePurgeOrphanedData()}
+            title="Permanently wipe leftover chats, messages, and contacts belonging to previously deleted users"
+            className="h-10 px-3.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-workspace)] hover:bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-2 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {purgingOrphans ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-primary)]" aria-hidden="true" />
+            ) : (
+              <Eraser className="w-3.5 h-3.5 text-[var(--status-danger)]" aria-hidden="true" />
+            )}
+            <span>{purgingOrphans ? 'Cleaning…' : 'Clean deleted data'}</span>
+          </button>
         </div>
       </div>
 
@@ -338,10 +422,10 @@ export function AdminUsersSection({
                     id="remove-user-title"
                     className="font-display text-base font-bold text-[var(--text-primary)]"
                   >
-                    Remove user account?
+                    Delete user account?
                   </h3>
                   <p className="text-xs text-[var(--text-muted)]">
-                    This action permanently deletes their Firestore data.
+                    Immediately signs them out and revokes access for this account.
                   </p>
                 </div>
               </div>
@@ -372,8 +456,10 @@ export function AdminUsersSection({
             </div>
 
             <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-              Removing this user deletes their public profile, private settings, contacts, block
-              list, conversation indexes, and removes them from all group member lists.
+              Deleting this user immediately signs them out, permanently blocks this account from
+              re-entering Kestrel, and erases every trace across the app: their profile, all direct
+              chats (from both sides), all group messages, attachments, reactions, reply quotes,
+              contacts, and memberships. They can rejoin only by creating a new account.
             </p>
 
             <div className="flex items-center justify-end gap-2.5 pt-1">

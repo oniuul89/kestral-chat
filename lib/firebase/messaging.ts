@@ -20,6 +20,7 @@ import {
 import type { User as FirebaseUser } from 'firebase/auth';
 import { auth, db } from './client';
 import { handleFirestoreError, OperationType } from './errors';
+import { AccountDeletedError, isAccountDeletedError } from './account-deletion';
 import {
   DEFAULT_BLOCK_CACHE_TTL_MS,
   DEFAULT_GROUP_MEMBERS_CACHE_TTL_MS,
@@ -42,6 +43,10 @@ import {
   validateGroupNickname,
   type GroupNicknameMemberLike,
 } from '@/lib/messaging/group-nickname';
+import {
+  extractDirectParticipantUids,
+  shouldHideDirectConversationForMissingPeer,
+} from '@/lib/admin/user-purge';
 import type {
   AttachmentItem,
   ConversationMemberItem,
@@ -97,6 +102,12 @@ const userProfileCache = new TtlDocCache<Record<string, unknown> | null>({
   ttlMs: DEFAULT_PROFILE_CACHE_TTL_MS,
   maxEntries: 300,
 });
+
+function isPermissionDeniedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = 'code' in error ? String((error as { code?: unknown }).code || '') : '';
+  return code === 'permission-denied' || code.endsWith('/permission-denied');
+}
 
 const peerBlockCache = new TtlDocCache<boolean>({
   ttlMs: DEFAULT_BLOCK_CACHE_TTL_MS,
@@ -354,6 +365,47 @@ export function mapUserDocToPublicProfile(
   };
 }
 
+export async function checkIsUserDeleted(
+  uid: string
+): Promise<{ deleted: boolean; reason?: string }> {
+  if (!uid) return { deleted: false };
+  try {
+    const snap = await getDoc(doc(db, 'deletedUsers', uid));
+    if (!snap.exists()) return { deleted: false };
+    const data = snap.data() as Record<string, unknown>;
+    return {
+      deleted: true,
+      reason: typeof data.reason === 'string' ? data.reason : undefined,
+    };
+  } catch {
+    return { deleted: false };
+  }
+}
+
+/**
+ * Watches a single lightweight document (/deletedUsers/{uid}) so that if an
+ * administrator deletes this account, the active client logs out immediately.
+ * Costs 1 read on session start and 0 ongoing reads unless deleted.
+ */
+export function subscribeAccountDeletionStatus(
+  uid: string,
+  onDeleted: (reason?: string) => void
+): Unsubscribe {
+  if (!uid) return () => undefined;
+  return onSnapshot(
+    doc(db, 'deletedUsers', uid),
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as Record<string, unknown>;
+        onDeleted(typeof data.reason === 'string' ? data.reason : undefined);
+      }
+    },
+    () => {
+      // Ignore transient listener errors during sign-out or offline transitions
+    }
+  );
+}
+
 const inflightBootstraps = new Map<
   string,
   Promise<{ user: UserProfile; settings: UserSettings }>
@@ -377,6 +429,7 @@ export async function bootstrapUserProfile(firebaseUser: FirebaseUser): Promise<
     const settingsPath = `users/${uid}/private/settings`;
     const userRef = doc(db, 'users', uid);
     const settingsRef = doc(db, 'users', uid, 'private', 'settings');
+    const deletedRef = doc(db, 'deletedUsers', uid);
 
     const safeEmail = clampStr(firebaseUser.email || `${uid}@kestrel.local`, 160);
     const safeDisplayName =
@@ -403,6 +456,15 @@ export async function bootstrapUserProfile(firebaseUser: FirebaseUser): Promise<
       try {
         await runTransaction(db, async (tx) => {
           txOp = OperationType.GET;
+          txPath = `deletedUsers/${uid}`;
+          const deletedSnap = await tx.get(deletedRef);
+          if (deletedSnap.exists()) {
+            const deletedData = (deletedSnap.data() || {}) as Record<string, unknown>;
+            throw new AccountDeletedError(
+              typeof deletedData.reason === 'string' ? deletedData.reason : undefined
+            );
+          }
+
           txPath = userPath;
           const userSnap = await tx.get(userRef);
 
@@ -474,6 +536,9 @@ export async function bootstrapUserProfile(firebaseUser: FirebaseUser): Promise<
           }
         });
       } catch (error) {
+        if (isAccountDeletedError(error)) {
+          throw error;
+        }
         const errCode =
           error && typeof error === 'object' && 'code' in error
             ? String((error as { code?: string }).code)
@@ -818,7 +883,11 @@ export function subscribeContacts(
         const profiles = await Promise.all(
           snap.docs.map(async (d) => {
             const raw = await getCachedUserProfileRaw(d.id);
-            if (!raw) return null;
+            if (!raw) {
+              // Self-heal stale contact pointing to an admin-deleted user
+              void deleteDoc(doc(db, 'users', uid, 'contacts', d.id)).catch(() => undefined);
+              return null;
+            }
             return mapUserDocToPublicProfile(d.id, raw, { isContact: true });
           })
         );
@@ -922,7 +991,11 @@ export function subscribeBlocks(
         const profiles = await Promise.all(
           snap.docs.map(async (d) => {
             const raw = await getCachedUserProfileRaw(d.id);
-            if (!raw) return null;
+            if (!raw) {
+              // Self-heal stale block entry pointing to an admin-deleted user
+              void deleteDoc(doc(db, 'users', uid, 'blocks', d.id)).catch(() => undefined);
+              return null;
+            }
             return mapUserDocToPublicProfile(d.id, raw, { isBlocked: true });
           })
         );
@@ -1241,6 +1314,8 @@ export function subscribeUserConversations(
   const memberDocs = new Map<string, ConversationMemberItem[]>();
   const memberDeliveredMap = new Map<string, Map<string, string | null>>();
   const peerProfiles = new Map<string, Record<string, unknown>>();
+  const missingPeerProfiles = new Set<string>();
+  const cleanedOrphanConvIds = new Set<string>();
   const peerBlockedMe = new Map<string, boolean>();
 
   const convUnsubs = new Map<string, Unsubscribe>();
@@ -1298,7 +1373,34 @@ export function subscribeUserConversations(
         };
       });
       const deliveredByMember = liveDeliveredCache.get(cid) ?? memberDeliveredMap.get(cid);
-      const peerUserId = String(idx.peerUserId || '');
+      let peerUserId = String(idx.peerUserId || '');
+      if (type === 'direct' && !peerUserId) {
+        const directParticipants = extractDirectParticipantUids({
+          conversationId: cid,
+          directPairKey: String(conv.directPairKey || ''),
+        });
+        const derivedPeer = directParticipants.find((uid) => uid !== currentUid);
+        if (derivedPeer) {
+          peerUserId = derivedPeer;
+          ensureCachedUserProfile(derivedPeer, true);
+        }
+      }
+
+      if (
+        shouldHideDirectConversationForMissingPeer({
+          type,
+          peerUserId,
+          missingPeerIds: missingPeerProfiles,
+        })
+      ) {
+        if (!cleanedOrphanConvIds.has(cid)) {
+          cleanedOrphanConvIds.add(cid);
+          void deleteDoc(doc(db, 'users', currentUid, 'conversations', cid)).catch(
+            () => undefined
+          );
+        }
+        continue;
+      }
 
       let peerUser: PublicProfile | null = null;
       if (type === 'direct' && peerUserId) {
@@ -1436,7 +1538,11 @@ export function subscribeUserConversations(
     const cachedRaw = userProfileCache.get(targetUid);
     if (cachedRaw !== undefined) {
       if (cachedRaw) {
+        missingPeerProfiles.delete(targetUid);
         peerProfiles.set(targetUid, cachedRaw);
+      } else {
+        peerProfiles.delete(targetUid);
+        missingPeerProfiles.add(targetUid);
       }
     } else if (!requestedProfiles.has(targetUid)) {
       requestedProfiles.add(targetUid);
@@ -1444,9 +1550,13 @@ export function subscribeUserConversations(
         .then((raw) => {
           if (disposed) return;
           if (raw) {
+            missingPeerProfiles.delete(targetUid);
             peerProfiles.set(targetUid, raw);
-            emit();
+          } else {
+            peerProfiles.delete(targetUid);
+            missingPeerProfiles.add(targetUid);
           }
+          emit();
         })
         .catch(() => {
           requestedProfiles.delete(targetUid);
@@ -1485,10 +1595,27 @@ export function subscribeUserConversations(
               convDocs.set(cid, convData);
               convPending.set(cid, snap.metadata.hasPendingWrites);
               emit();
+            } else {
+              // Conversation was deleted (e.g., admin purged user/group) — remove immediately
+              convDocs.delete(cid);
+              convPending.delete(cid);
+              if (!cleanedOrphanConvIds.has(cid)) {
+                cleanedOrphanConvIds.add(cid);
+                void deleteDoc(doc(db, 'users', currentUid, 'conversations', cid)).catch(
+                  () => undefined
+                );
+              }
+              emit();
             }
           },
           (error) => {
             if (!auth.currentUser) return;
+            if (isPermissionDeniedError(error)) {
+              convDocs.delete(cid);
+              convPending.delete(cid);
+              emit();
+              return;
+            }
             handleFirestoreError(error, OperationType.GET, cPath);
           }
         )
@@ -1710,7 +1837,7 @@ export function subscribeConversationMessages(
       scheduleEmit();
     },
     (error) => {
-      if (!auth.currentUser) return;
+      if (!auth.currentUser || isPermissionDeniedError(error)) return;
       handleFirestoreError(error, OperationType.LIST, msgPath);
     }
   );
@@ -1727,7 +1854,7 @@ export function subscribeConversationMessages(
       scheduleEmit();
     },
     (error) => {
-      if (!auth.currentUser) return;
+      if (!auth.currentUser || isPermissionDeniedError(error)) return;
       handleFirestoreError(error, OperationType.LIST, reactPath);
     }
   );
@@ -1756,7 +1883,7 @@ export function subscribeConversationMessages(
         scheduleEmit();
       },
       (error) => {
-        if (!auth.currentUser) return;
+        if (!auth.currentUser || isPermissionDeniedError(error)) return;
         handleFirestoreError(error, OperationType.LIST, memPath);
       }
     );
@@ -2331,7 +2458,7 @@ export function subscribeTypingIndicators(
       onChange(names);
     },
     (error) => {
-      if (!auth.currentUser) return;
+      if (!auth.currentUser || isPermissionDeniedError(error)) return;
       handleFirestoreError(error, OperationType.LIST, path);
     }
   );
