@@ -59,6 +59,8 @@ import {
   updateGroupMemberNickname,
 } from '@/lib/firebase/messaging';
 import {
+  isUserEffectivelyOnline,
+  PRESENCE_ACTIVITY_EVENT,
   shouldEnableTypingIndicators,
   shouldMarkInitialConversationDelivered,
   shouldWriteSharedMemberReceipt,
@@ -287,6 +289,73 @@ export function MessagingWorkspace({
     autoSaveContactsRef.current = autoSaveContacts;
   }, [autoSaveContacts]);
 
+  // Zero-read client-side clock tick (60s while visible) so stale online badges
+  // automatically flip to Offline / Last Seen without a single Firestore read.
+  const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const tick = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        setPresenceNowMs(Date.now());
+      }
+    };
+    const interval = setInterval(tick, 60_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, []);
+
+  // Keep user marked active in-memory while speaking on an audio call so they don't idle out
+  const hasActiveCall = activeCall !== null;
+  useEffect(() => {
+    if (!hasActiveCall || typeof window === 'undefined') return;
+    window.dispatchEvent(new Event(PRESENCE_ACTIVITY_EVENT));
+    const timer = setInterval(() => {
+      window.dispatchEvent(new Event(PRESENCE_ACTIVITY_EVENT));
+    }, 3 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [hasActiveCall]);
+
+  const effectiveConversations = useMemo<ConversationSummary[]>(
+    () =>
+      conversations.map((c) => {
+        const peer = c.peerUser
+          ? {
+              ...c.peerUser,
+              isOnline: isUserEffectivelyOnline({
+                isOnline: c.peerUser.isOnline,
+                lastSeenAt: c.peerUser.lastSeenAt,
+                presenceExpiresAt: c.peerUser.presenceExpiresAt,
+                nowMs: presenceNowMs,
+              }),
+            }
+          : null;
+        const members =
+          c.members.length > 0
+            ? c.members.map((m) =>
+                m.userId === user.id
+                  ? m
+                  : {
+                      ...m,
+                      isOnline: isUserEffectivelyOnline({
+                        isOnline: m.isOnline,
+                        lastSeenAt: m.lastSeenAt,
+                        presenceExpiresAt: m.presenceExpiresAt,
+                        nowMs: presenceNowMs,
+                      }),
+                    }
+              )
+            : c.members;
+        return {
+          ...c,
+          peerUser: peer,
+          members,
+        };
+      }),
+    [conversations, presenceNowMs, user.id]
+  );
+
   // Background-tab alert tracking
   const [backgroundUnreadCount, setBackgroundUnreadCount] = useState(0);
   const [latestBgSender, setLatestBgSender] = useState<string | null>(null);
@@ -297,12 +366,12 @@ export function MessagingWorkspace({
   const activeConversation = useMemo(
     () =>
       resolveVisibleConversation({
-        conversations,
+        conversations: effectiveConversations,
         navTab: effectiveTab,
         activeInboxId: activeInboxConvId,
         activeGroupId: activeGroupConvId,
       }),
-    [conversations, effectiveTab, activeInboxConvId, activeGroupConvId]
+    [effectiveConversations, effectiveTab, activeInboxConvId, activeGroupConvId]
   );
 
   const activeConvId = activeConversation?.id ?? null;
@@ -1454,7 +1523,7 @@ export function MessagingWorkspace({
                 } w-full md:w-auto h-full min-h-0`}
               >
                 <ConversationSidebar
-                  conversations={conversations}
+                  conversations={effectiveConversations}
                   activeConversationId={activeConvId}
                   onSelectConversation={handleSelectConversation}
                   navTab={effectiveTab}

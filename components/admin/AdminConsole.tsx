@@ -52,6 +52,7 @@ import {
   subscribeRetentionPolicy,
 } from '@/lib/firebase/admin';
 import {
+  isUserEffectivelyOnline,
   readCachedAdminTelemetry,
   writeCachedAdminTelemetry,
 } from '@/lib/firebase/read-optimization';
@@ -304,8 +305,13 @@ export function AdminConsole({
       rawUsers.map((u) => ({
         ...u,
         email: userEmailsByUid[u.uid] ?? u.email ?? null,
+        isOnline: isUserEffectivelyOnline({
+          isOnline: u.isOnline,
+          lastSeenAt: u.lastSeenAt,
+          nowMs,
+        }),
       })),
-    [rawUsers, userEmailsByUid]
+    [rawUsers, userEmailsByUid, nowMs]
   );
 
   const metrics = useMemo(

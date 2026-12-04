@@ -22,9 +22,11 @@ import { auth, db } from './client';
 import { handleFirestoreError, OperationType } from './errors';
 import { AccountDeletedError, isAccountDeletedError } from './account-deletion';
 import {
+  computePresenceExpiresAt,
   DEFAULT_BLOCK_CACHE_TTL_MS,
   DEFAULT_GROUP_MEMBERS_CACHE_TTL_MS,
   DEFAULT_PROFILE_CACHE_TTL_MS,
+  isUserEffectivelyOnline,
   shouldSubscribeLiveMembers,
   shouldWriteSharedMemberReceipt,
   TtlDocCache,
@@ -173,9 +175,19 @@ function mapRawMemberDocsToItems(
       isOnline:
         id === currentUid
           ? true
-          : showOnline && peerRaw
-            ? Boolean(peerRaw.isOnline)
+          : peerRaw
+            ? isUserEffectivelyOnline({
+                isOnline: Boolean(peerRaw.isOnline),
+                lastSeenAt: toOptionalIso(peerRaw.lastSeenAt),
+                showOnline,
+              })
             : false,
+      presenceExpiresAt:
+        id === currentUid
+          ? null
+          : showOnline && peerRaw
+            ? computePresenceExpiresAt(Boolean(peerRaw.isOnline), toOptionalIso(peerRaw.lastSeenAt))
+            : null,
     };
   });
   return { items, deliveredMap };
@@ -329,6 +341,7 @@ export function mapUserDocToProfile(
   email: string,
   emailVerified: boolean
 ): UserProfile {
+  const rawLastSeen = toOptionalIso(data.lastSeenAt);
   return {
     id: uid,
     email,
@@ -338,9 +351,12 @@ export function mapUserDocToProfile(
     bio: String(data.bio || ''),
     emailVerified,
     onboardingCompleted: Boolean(data.onboardingCompleted),
-    lastSeenAt: toOptionalIso(data.lastSeenAt),
+    lastSeenAt: rawLastSeen,
     createdAt: toIso(data.createdAt),
-    isOnline: Boolean(data.isOnline),
+    isOnline: isUserEffectivelyOnline({
+      isOnline: Boolean(data.isOnline),
+      lastSeenAt: rawLastSeen,
+    }),
     isSuspended: Boolean(data.isSuspended),
   };
 }
@@ -352,14 +368,21 @@ export function mapUserDocToPublicProfile(
 ): PublicProfile {
   const showOnline = data.showOnline !== false;
   const showLastSeen = data.showLastSeen !== false;
+  const rawLastSeen = toOptionalIso(data.lastSeenAt);
+  const rawOnline = Boolean(data.isOnline);
   return {
     id: uid,
     username: String(data.username || 'user'),
     displayName: String(data.displayName || 'Kestrel User'),
     avatarUrl: data.avatarUrl ? String(data.avatarUrl) : null,
     bio: String(data.bio || ''),
-    lastSeenAt: showLastSeen ? toOptionalIso(data.lastSeenAt) : null,
-    isOnline: showOnline ? Boolean(data.isOnline) : false,
+    lastSeenAt: showLastSeen ? rawLastSeen : null,
+    isOnline: isUserEffectivelyOnline({
+      isOnline: rawOnline,
+      lastSeenAt: rawLastSeen,
+      showOnline,
+    }),
+    presenceExpiresAt: showOnline ? computePresenceExpiresAt(rawOnline, rawLastSeen) : null,
     isContact: flags?.isContact ?? false,
     isBlocked: flags?.isBlocked ?? false,
   };
@@ -1357,6 +1380,8 @@ export function subscribeUserConversations(
         const profileDisplayName = String(
           liveRaw.displayName || m.profileDisplayName || m.displayName
         );
+        const rawLastSeen = toOptionalIso(liveRaw.lastSeenAt);
+        const rawOnline = Boolean(liveRaw.isOnline);
         return {
           ...m,
           profileDisplayName,
@@ -1368,8 +1393,21 @@ export function subscribeUserConversations(
           username: String(liveRaw.username || m.username),
           avatarUrl: liveRaw.avatarUrl ? String(liveRaw.avatarUrl) : null,
           bio: String(liveRaw.bio || m.bio),
-          lastSeenAt: showLastSeen ? toOptionalIso(liveRaw.lastSeenAt) : null,
-          isOnline: m.userId === currentUid ? true : showOnline ? Boolean(liveRaw.isOnline) : false,
+          lastSeenAt: showLastSeen ? rawLastSeen : null,
+          isOnline:
+            m.userId === currentUid
+              ? true
+              : isUserEffectivelyOnline({
+                  isOnline: rawOnline,
+                  lastSeenAt: rawLastSeen,
+                  showOnline,
+                }),
+          presenceExpiresAt:
+            m.userId === currentUid
+              ? null
+              : showOnline
+                ? computePresenceExpiresAt(rawOnline, rawLastSeen)
+                : null,
         };
       });
       const deliveredByMember = liveDeliveredCache.get(cid) ?? memberDeliveredMap.get(cid);
@@ -2451,7 +2489,7 @@ export function subscribeTypingIndicators(
         const data = d.data() as Record<string, unknown>;
         if (!data.isTyping) continue;
         const updatedMs = new Date(toIso(data.updatedAt)).getTime();
-        if (now - updatedMs < 6000) {
+        if (now - updatedMs < 6500) {
           names.push(String(data.displayName || 'Someone'));
         }
       }

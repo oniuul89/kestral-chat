@@ -41,6 +41,7 @@ export interface PublicProfile {
   bio: string;
   lastSeenAt: string | null;
   isOnline: boolean;
+  presenceExpiresAt?: number | null;
   isBlocked?: boolean;
   isContact?: boolean;
 }
@@ -122,6 +123,7 @@ export interface ConversationMemberItem {
   lastReadAt: string | null;
   lastSeenAt: string | null;
   isOnline: boolean;
+  presenceExpiresAt?: number | null;
 }
 
 export interface ConversationSummary {

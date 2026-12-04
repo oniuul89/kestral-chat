@@ -2,9 +2,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAttachmentCacheRequestKey,
+  computePresenceExpiresAt,
   DEFAULT_PRESENCE_HEARTBEAT_MS,
+  DEFAULT_PRESENCE_STALE_MS,
   filterCallableConversationIds,
   isFirestoreQuotaError,
+  isUserEffectivelyOnline,
   readCachedAdminTelemetry,
   shouldEnableTypingIndicators,
   shouldMarkInitialConversationDelivered,
@@ -89,9 +92,10 @@ describe('TtlDocCache', () => {
 });
 
 describe('shouldRunPresenceUpdate', () => {
-  it('throttles heartbeats to 5 minutes and skips hidden tabs', () => {
+  it('throttles heartbeats to 5 minutes and skips hidden, idle, or offline tabs', () => {
     assert.equal(DEFAULT_PRESENCE_HEARTBEAT_MS, 300_000);
 
+    // Hidden tab -> 0 heartbeats
     assert.equal(
       shouldRunPresenceUpdate({
         reason: 'heartbeat',
@@ -104,32 +108,65 @@ describe('shouldRunPresenceUpdate', () => {
       false
     );
 
+    // Idle foreground tab -> 0 heartbeats
     assert.equal(
       shouldRunPresenceUpdate({
         reason: 'heartbeat',
         isVisible: true,
+        isIdle: true,
         nextOnlineState: true,
         lastOnlineState: true,
-        lastWrittenAtMs: 100_000,
-        nowMs: 200_000, // only 100s elapsed
+        lastWrittenAtMs: 0,
+        nowMs: 500_000,
       }),
       false
     );
 
+    // Already marked offline -> 0 heartbeats
     assert.equal(
       shouldRunPresenceUpdate({
         reason: 'heartbeat',
         isVisible: true,
+        isIdle: false,
+        nextOnlineState: true,
+        lastOnlineState: false,
+        lastWrittenAtMs: 0,
+        nowMs: 500_000,
+      }),
+      false
+    );
+
+    // Active visible tab under interval -> skip
+    assert.equal(
+      shouldRunPresenceUpdate({
+        reason: 'heartbeat',
+        isVisible: true,
+        isIdle: false,
         nextOnlineState: true,
         lastOnlineState: true,
         lastWrittenAtMs: 100_000,
-        nowMs: 400_000, // 300s elapsed
+        nowMs: 200_000,
+      }),
+      false
+    );
+
+    // Active visible tab at interval -> allow
+    assert.equal(
+      shouldRunPresenceUpdate({
+        reason: 'heartbeat',
+        isVisible: true,
+        isIdle: false,
+        nextOnlineState: true,
+        lastOnlineState: true,
+        lastWrittenAtMs: 100_000,
+        nowMs: 400_000,
       }),
       true
     );
   });
 
-  it('debounces rapid tab switches and avoids duplicate online/offline writes', () => {
+  it('never drops offline transitions, deduplicates redundant writes, and allows immediate return from offline', () => {
+    // Duplicate online write suppressed
     assert.equal(
       shouldRunPresenceUpdate({
         reason: 'visibility',
@@ -142,6 +179,7 @@ describe('shouldRunPresenceUpdate', () => {
       false
     );
 
+    // Offline transition MUST succeed even if opened < 15s ago so user is never stuck Online
     assert.equal(
       shouldRunPresenceUpdate({
         reason: 'visibility',
@@ -149,21 +187,157 @@ describe('shouldRunPresenceUpdate', () => {
         nextOnlineState: false,
         lastOnlineState: true,
         lastWrittenAtMs: 45_000,
-        nowMs: 50_000, // only 5s elapsed
+        nowMs: 50_000,
+      }),
+      true
+    );
+
+    // Duplicate offline write suppressed
+    assert.equal(
+      shouldRunPresenceUpdate({
+        reason: 'idle',
+        isVisible: true,
+        nextOnlineState: false,
+        lastOnlineState: false,
+        lastWrittenAtMs: 45_000,
+        nowMs: 500_000,
       }),
       false
     );
 
+    // Idle transition writes offline once
     assert.equal(
       shouldRunPresenceUpdate({
-        reason: 'visibility',
-        isVisible: false,
+        reason: 'idle',
+        isVisible: true,
         nextOnlineState: false,
         lastOnlineState: true,
-        lastWrittenAtMs: 30_000,
-        nowMs: 50_000, // 20s elapsed
+        lastWrittenAtMs: 45_000,
+        nowMs: 500_000,
       }),
       true
+    );
+
+    // Activity return from offline marks online immediately when visible
+    assert.equal(
+      shouldRunPresenceUpdate({
+        reason: 'activity',
+        isVisible: true,
+        nextOnlineState: true,
+        lastOnlineState: false,
+        lastWrittenAtMs: 500_000,
+        nowMs: 505_000,
+      }),
+      true
+    );
+
+    // Network offline / unload marks offline once
+    assert.equal(
+      shouldRunPresenceUpdate({
+        reason: 'offline',
+        isVisible: true,
+        nextOnlineState: false,
+        lastOnlineState: true,
+        lastWrittenAtMs: 500_000,
+        nowMs: 501_000,
+      }),
+      true
+    );
+  });
+});
+
+describe('isUserEffectivelyOnline & computePresenceExpiresAt', () => {
+  it('automatically expires stale isOnline=true users after 7 minutes with zero Firestore reads', () => {
+    assert.equal(DEFAULT_PRESENCE_STALE_MS, 7 * 60 * 1000);
+    const nowMs = Date.parse('2026-12-03T12:00:00.000Z');
+
+    // Fresh heartbeat (4 minutes ago) -> Online
+    assert.equal(
+      isUserEffectivelyOnline({
+        isOnline: true,
+        lastSeenAt: '2026-12-03T11:56:00.000Z',
+        nowMs,
+      }),
+      true
+    );
+
+    // Stale stuck-online user (10 minutes ago) -> Offline
+    assert.equal(
+      isUserEffectivelyOnline({
+        isOnline: true,
+        lastSeenAt: '2026-12-03T11:50:00.000Z',
+        nowMs,
+      }),
+      false
+    );
+
+    // Stuck-online user from earlier in the day (6 hours ago) -> Offline
+    assert.equal(
+      isUserEffectivelyOnline({
+        isOnline: true,
+        lastSeenAt: '2026-12-03T06:00:00.000Z',
+        nowMs,
+      }),
+      false
+    );
+
+    // Explicitly offline even with recent lastSeenAt -> Offline
+    assert.equal(
+      isUserEffectivelyOnline({
+        isOnline: false,
+        lastSeenAt: '2026-12-03T11:59:50.000Z',
+        nowMs,
+      }),
+      false
+    );
+
+    // Missing lastSeenAt -> never assumed stuck online forever
+    assert.equal(
+      isUserEffectivelyOnline({
+        isOnline: true,
+        lastSeenAt: null,
+        nowMs,
+      }),
+      false
+    );
+
+    // Privacy setting showOnline=false always returns false
+    assert.equal(
+      isUserEffectivelyOnline({
+        isOnline: true,
+        lastSeenAt: '2026-12-03T11:59:50.000Z',
+        showOnline: false,
+        nowMs,
+      }),
+      false
+    );
+  });
+
+  it('supports privacy-preserving presenceExpiresAt when lastSeenAt is hidden from display', () => {
+    const lastSeenIso = '2026-12-03T11:55:00.000Z';
+    const expiresAt = computePresenceExpiresAt(true, lastSeenIso);
+    assert.ok(expiresAt !== null);
+
+    // At 12:00 (5 min later) -> still online even though lastSeenAt is hidden (null)
+    assert.equal(
+      isUserEffectivelyOnline({
+        isOnline: true,
+        lastSeenAt: null,
+        presenceExpiresAt: expiresAt,
+        nowMs: Date.parse('2026-12-03T12:00:00.000Z'),
+      }),
+      true
+    );
+
+    // At 12:03 (8 min later) -> automatically expires to offline
+    assert.equal(
+      isUserEffectivelyOnline({
+        isOnline: true,
+        lastSeenAt: null,
+        presenceExpiresAt: expiresAt,
+        nowMs: Date.parse('2026-12-03T12:03:00.000Z'),
+      }),
+      false
     );
   });
 });

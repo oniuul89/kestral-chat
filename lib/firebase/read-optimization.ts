@@ -4,10 +4,14 @@
  * callable conversation filtering, initial delivery guards, and quota error detection.
  */
 
-export const DEFAULT_PROFILE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-export const DEFAULT_BLOCK_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-export const DEFAULT_PRESENCE_HEARTBEAT_MS = 5 * 60 * 1000; // 5 minutes (down from 45s)
-export const DEFAULT_PRESENCE_VISIBILITY_COOLDOWN_MS = 15 * 1000; // 15s tab-switch debounce
+export const DEFAULT_PROFILE_CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutes
+export const DEFAULT_BLOCK_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+export const DEFAULT_PRESENCE_HEARTBEAT_MS = 5 * 60 * 1000; // 5 minutes while actively using app
+export const DEFAULT_PRESENCE_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes without interaction -> offline & stop heartbeats
+export const DEFAULT_PRESENCE_STALE_MS = 7 * 60 * 1000; // 7 minutes without fresh lastSeenAt -> auto-offline client-side
+export const DEFAULT_PRESENCE_HIDE_DEBOUNCE_MS = 12 * 1000; // 12s tab-hide debounce (0 writes on quick tab switches)
+export const DEFAULT_PRESENCE_VISIBILITY_COOLDOWN_MS = 15 * 1000; // 15s cooldown for rapid online re-writes
+export const PRESENCE_ACTIVITY_EVENT = 'kestrel:presence-activity';
 export const DEFAULT_MAX_CALL_SIGNAL_LISTENERS = 20;
 export const DEFAULT_ADMIN_TELEMETRY_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const ADMIN_TELEMETRY_CACHE_KEY = 'kestrel_admin_telemetry_cache_v1';
@@ -105,8 +109,9 @@ export class TtlDocCache<T> {
 }
 
 export interface PresenceUpdateDecisionInput {
-  reason: 'heartbeat' | 'visibility' | 'unload';
+  reason: 'heartbeat' | 'visibility' | 'idle' | 'activity' | 'unload' | 'offline';
   isVisible: boolean;
+  isIdle?: boolean;
   nextOnlineState: boolean;
   lastOnlineState: boolean | null;
   lastWrittenAtMs: number;
@@ -117,26 +122,49 @@ export interface PresenceUpdateDecisionInput {
 
 /**
  * Decides whether a client should write a presence update to `/users/{uid}`.
- * Reduces idle write/read amplification dramatically while keeping online/offline
- * state responsive when actually opening/closing the app.
+ * - Idle tabs & background tabs perform ZERO heartbeats (saving ~99% presence quota).
+ * - Leaving/hiding/idling/unloading ALWAYS writes `isOnline: false` once if currently online
+ *   so users never get stuck showing "Online" all day.
+ * - Duplicate state writes are always suppressed.
  */
 export function shouldRunPresenceUpdate(input: PresenceUpdateDecisionInput): boolean {
   const minHeartbeat = input.minHeartbeatIntervalMs ?? DEFAULT_PRESENCE_HEARTBEAT_MS;
   const minVisibility = input.minVisibilityCooldownMs ?? DEFAULT_PRESENCE_VISIBILITY_COOLDOWN_MS;
   const elapsed = input.nowMs - input.lastWrittenAtMs;
+  const isIdle = Boolean(input.isIdle);
 
-  if (input.reason === 'unload') {
+  if (input.reason === 'unload' || input.reason === 'offline') {
+    return input.lastOnlineState !== false;
+  }
+
+  if (input.reason === 'idle') {
     return input.lastOnlineState !== false;
   }
 
   if (input.reason === 'heartbeat') {
-    if (!input.isVisible) return false;
+    if (!input.isVisible || isIdle || input.lastOnlineState === false) return false;
     return elapsed >= minHeartbeat;
   }
 
-  // Visibility change: ignore duplicate state writes or rapid tab flips
+  // Visibility or activity return: ignore duplicate state writes
   if (input.lastOnlineState === input.nextOnlineState) {
     return false;
+  }
+
+  // Never drop an offline transition — a dropped offline write is what leaves users stuck Online!
+  if (input.nextOnlineState === false) {
+    return true;
+  }
+
+  // Returning to online from hidden/idle requires the tab to be visible
+  if (!input.isVisible) {
+    return false;
+  }
+
+  // If already explicitly marked offline, immediately allow coming back online;
+  // otherwise guard rapid online re-writes with cooldown.
+  if (input.lastOnlineState === false) {
+    return true;
   }
 
   if (input.lastWrittenAtMs > 0 && elapsed < minVisibility) {
@@ -144,6 +172,65 @@ export function shouldRunPresenceUpdate(input: PresenceUpdateDecisionInput): boo
   }
 
   return true;
+}
+
+function parseTimestampMs(value: string | number | null | undefined): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Computes the client-side epoch timestamp (ms) after which an `isOnline: true`
+ * flag is considered stale and automatically treated as offline (0 Firestore reads).
+ */
+export function computePresenceExpiresAt(
+  isOnline: boolean,
+  lastSeenAt: string | number | null | undefined,
+  staleAfterMs: number = DEFAULT_PRESENCE_STALE_MS
+): number | null {
+  if (!isOnline) return null;
+  const lastSeenMs = parseTimestampMs(lastSeenAt);
+  if (lastSeenMs === null) return null;
+  return lastSeenMs + staleAfterMs;
+}
+
+export interface EffectiveOnlineInput {
+  isOnline: boolean;
+  lastSeenAt?: string | number | null;
+  presenceExpiresAt?: number | null;
+  showOnline?: boolean;
+  nowMs?: number;
+  staleAfterMs?: number;
+}
+
+/**
+ * Determines whether a user is genuinely online right now with ZERO Firestore traffic.
+ * Even if their phone died, browser crashed, or tab closed before `isOnline: false`
+ * reached Firestore, stale `isOnline: true` flags automatically expire after `staleAfterMs`.
+ */
+export function isUserEffectivelyOnline(input: EffectiveOnlineInput): boolean {
+  if (input.showOnline === false) return false;
+  if (!input.isOnline) return false;
+
+  const nowMs = input.nowMs ?? Date.now();
+  const staleAfterMs = input.staleAfterMs ?? DEFAULT_PRESENCE_STALE_MS;
+
+  if (typeof input.presenceExpiresAt === 'number' && Number.isFinite(input.presenceExpiresAt)) {
+    return nowMs <= input.presenceExpiresAt;
+  }
+
+  const lastSeenMs = parseTimestampMs(input.lastSeenAt);
+  if (lastSeenMs === null) {
+    return false;
+  }
+
+  return nowMs - lastSeenMs <= staleAfterMs;
 }
 
 export interface CallableConversationLike {
@@ -339,7 +426,7 @@ export function writeCachedAdminTelemetry<TTelemetry>(options: {
   }
 }
 
-export const DEFAULT_GROUP_MEMBERS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export const DEFAULT_GROUP_MEMBERS_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const ATTACHMENT_CACHE_NAME = 'kestrel-attachments-v1';
 
 /**

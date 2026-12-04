@@ -42,6 +42,9 @@ import {
 } from '@/lib/firebase/account-deletion';
 import {
   DEFAULT_PRESENCE_HEARTBEAT_MS,
+  DEFAULT_PRESENCE_HIDE_DEBOUNCE_MS,
+  DEFAULT_PRESENCE_IDLE_TIMEOUT_MS,
+  PRESENCE_ACTIVITY_EVENT,
   shouldRunPresenceUpdate,
 } from '@/lib/firebase/read-optimization';
 import { isPlatformAdminUser } from '@/lib/admin/analytics';
@@ -353,16 +356,37 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
     };
   }, [firebaseUser, forceSignOutDeletedAccount]);
 
-  // Online presence heartbeat & visibility tracking (verified accounts only)
-  // Throttled to 5-minute heartbeats + 15s tab-switch debounce to avoid read/write amplification.
+  // Online presence lifecycle (verified accounts only):
+  // - Idle tabs (5 min without interaction) and hidden tabs stop ALL heartbeats (0 background writes).
+  // - Tab hiding uses a 12s debounce (0 writes for quick tab flips; guaranteed offline write if away).
+  // - pagehide / beforeunload / network offline immediately attempt a single offline write.
+  // - Active users refresh lastSeenAt every 5 min; viewers expire stale online flags automatically at 7 min.
   useEffect(() => {
     if (!firebaseUser || !firebaseUser.emailVerified) return;
     const uid = firebaseUser.uid;
     let lastWrittenAtMs = Date.now();
     let lastOnlineState: boolean | null = true;
+    let lastActivityAtMs = Date.now();
+    let isIdle = false;
+    let hideDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearHideTimer = () => {
+      if (hideDebounceTimer !== null) {
+        clearTimeout(hideDebounceTimer);
+        hideDebounceTimer = null;
+      }
+    };
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
 
     const triggerPresence = (
-      reason: 'heartbeat' | 'visibility' | 'unload',
+      reason: 'heartbeat' | 'visibility' | 'idle' | 'activity' | 'unload' | 'offline',
       nextOnlineState: boolean
     ) => {
       const nowMs = Date.now();
@@ -372,6 +396,7 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
         !shouldRunPresenceUpdate({
           reason,
           isVisible,
+          isIdle,
           nextOnlineState,
           lastOnlineState,
           lastWrittenAtMs,
@@ -385,23 +410,119 @@ export function FirebaseProvider({ children }: { children: React.ReactNode }) {
       void updatePresence(uid, nextOnlineState);
     };
 
-    const handleVisibility = () => {
-      triggerPresence('visibility', document.visibilityState === 'visible');
+    const scheduleIdleCheck = () => {
+      clearIdleTimer();
+      const isVisible =
+        typeof document === 'undefined' || document.visibilityState === 'visible';
+      if (!isVisible) return;
+      idleTimer = setTimeout(() => {
+        const nowMs = Date.now();
+        if (nowMs - lastActivityAtMs >= DEFAULT_PRESENCE_IDLE_TIMEOUT_MS) {
+          isIdle = true;
+          triggerPresence('idle', false);
+        } else {
+          scheduleIdleCheck();
+        }
+      }, DEFAULT_PRESENCE_IDLE_TIMEOUT_MS);
     };
+
+    const handleUserActivity = () => {
+      const nowMs = Date.now();
+      // Throttle in-memory activity timestamp updates to at most once per second (0 Firestore cost)
+      if (nowMs - lastActivityAtMs < 1000 && !isIdle && lastOnlineState === true) {
+        return;
+      }
+      lastActivityAtMs = nowMs;
+      const wasIdle = isIdle;
+      isIdle = false;
+      scheduleIdleCheck();
+      if (
+        (wasIdle || lastOnlineState === false) &&
+        (typeof document === 'undefined' || document.visibilityState === 'visible')
+      ) {
+        clearHideTimer();
+        triggerPresence('activity', true);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        clearHideTimer();
+        lastActivityAtMs = Date.now();
+        isIdle = false;
+        scheduleIdleCheck();
+        triggerPresence('visibility', true);
+      } else {
+        clearIdleTimer();
+        clearHideTimer();
+        hideDebounceTimer = setTimeout(() => {
+          hideDebounceTimer = null;
+          if (document.visibilityState !== 'visible') {
+            triggerPresence('visibility', false);
+          }
+        }, DEFAULT_PRESENCE_HIDE_DEBOUNCE_MS);
+      }
+    };
+
     const handleUnload = () => {
+      clearHideTimer();
+      clearIdleTimer();
       triggerPresence('unload', false);
     };
 
+    const handleNetworkOffline = () => {
+      clearHideTimer();
+      clearIdleTimer();
+      triggerPresence('offline', false);
+    };
+
+    const handleNetworkOnline = () => {
+      if (document.visibilityState === 'visible') {
+        lastActivityAtMs = Date.now();
+        isIdle = false;
+        scheduleIdleCheck();
+        triggerPresence('activity', true);
+      }
+    };
+
     const heartbeat = setInterval(() => {
+      if (Date.now() - lastActivityAtMs >= DEFAULT_PRESENCE_IDLE_TIMEOUT_MS) {
+        if (!isIdle) {
+          isIdle = true;
+          triggerPresence('idle', false);
+        }
+        return;
+      }
       triggerPresence('heartbeat', true);
     }, DEFAULT_PRESENCE_HEARTBEAT_MS);
 
+    scheduleIdleCheck();
+
     document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handleUnload);
     window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('offline', handleNetworkOffline);
+    window.addEventListener('online', handleNetworkOnline);
+    window.addEventListener('pointerdown', handleUserActivity, { passive: true });
+    window.addEventListener('keydown', handleUserActivity, { passive: true });
+    window.addEventListener('touchstart', handleUserActivity, { passive: true });
+    window.addEventListener('focus', handleUserActivity);
+    window.addEventListener(PRESENCE_ACTIVITY_EVENT, handleUserActivity);
+
     return () => {
+      clearHideTimer();
+      clearIdleTimer();
       clearInterval(heartbeat);
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handleUnload);
       window.removeEventListener('beforeunload', handleUnload);
+      window.removeEventListener('offline', handleNetworkOffline);
+      window.removeEventListener('online', handleNetworkOnline);
+      window.removeEventListener('pointerdown', handleUserActivity);
+      window.removeEventListener('keydown', handleUserActivity);
+      window.removeEventListener('touchstart', handleUserActivity);
+      window.removeEventListener('focus', handleUserActivity);
+      window.removeEventListener(PRESENCE_ACTIVITY_EVENT, handleUserActivity);
     };
   }, [firebaseUser]);
 

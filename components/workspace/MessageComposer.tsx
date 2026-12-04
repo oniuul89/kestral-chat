@@ -172,7 +172,7 @@ export function MessageComposer({
       if (
         prefs.showTypingToOthers &&
         value.trim().length > 0 &&
-        now - lastTypingSentRef.current > 2400
+        now - lastTypingSentRef.current > 4500
       ) {
         lastTypingSentRef.current = now;
         isTypingActiveRef.current = true;

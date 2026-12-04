@@ -24,6 +24,7 @@ import {
   markAutoContactDismissed,
 } from '@/lib/messaging/auto-contacts';
 import { useFirebaseAuth } from '@/components/providers/FirebaseProvider';
+import { isUserEffectivelyOnline } from '@/lib/firebase/read-optimization';
 import type { PublicProfile } from '@/types/messaging';
 
 interface ContactsViewProps {
@@ -33,14 +34,57 @@ interface ContactsViewProps {
 
 export function ContactsView({ onStartDirectChat, onNotify }: ContactsViewProps) {
   const { profile } = useFirebaseAuth();
-  const [contacts, setContacts] = useState<PublicProfile[]>([]);
+  const [rawContacts, setContacts] = useState<PublicProfile[]>([]);
   const [blocked, setBlocked] = useState<PublicProfile[]>([]);
   const [query, setQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<PublicProfile[]>([]);
+  const [rawSearchResults, setSearchResults] = useState<PublicProfile[]>([]);
   const [loading, setLoading] = useState(true);
   const [searching, setSearching] = useState(false);
+  const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
 
-  const contactIds = useMemo(() => new Set(contacts.map((c) => c.id)), [contacts]);
+  useEffect(() => {
+    const tick = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        setPresenceNowMs(Date.now());
+      }
+    };
+    const interval = setInterval(tick, 60_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, []);
+
+  const contacts = useMemo(
+    () =>
+      rawContacts.map((c) => ({
+        ...c,
+        isOnline: isUserEffectivelyOnline({
+          isOnline: c.isOnline,
+          lastSeenAt: c.lastSeenAt,
+          presenceExpiresAt: c.presenceExpiresAt,
+          nowMs: presenceNowMs,
+        }),
+      })),
+    [rawContacts, presenceNowMs]
+  );
+
+  const searchResults = useMemo(
+    () =>
+      rawSearchResults.map((u) => ({
+        ...u,
+        isOnline: isUserEffectivelyOnline({
+          isOnline: u.isOnline,
+          lastSeenAt: u.lastSeenAt,
+          presenceExpiresAt: u.presenceExpiresAt,
+          nowMs: presenceNowMs,
+        }),
+      })),
+    [rawSearchResults, presenceNowMs]
+  );
+
+  const contactIds = useMemo(() => new Set(rawContacts.map((c) => c.id)), [rawContacts]);
   const blockedIds = useMemo(() => new Set(blocked.map((b) => b.id)), [blocked]);
 
   useEffect(() => {
